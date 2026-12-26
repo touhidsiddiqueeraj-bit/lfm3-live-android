@@ -1,0 +1,21 @@
+# Build outputs
+.gradle/
+build/
+app/build/
+app/.cxx/
+*.apk
+*.aab
+*.idsig
+SHA256SUMS.txt
+
+# Third-party source fetched by CI / setup
+third_party/
+
+# Local IDE / SDK files
+local.properties
+.idea/
+*.iml
+.DS_Store
+*.log
+*.jks
+*.keystore

@@ -1,0 +1,966 @@
+package com.lfm3.live
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.RenderEffect
+import android.graphics.Shader
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.OpenableColumns
+import android.provider.Settings
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.WindowInsets
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+class MainActivity : Activity() {
+
+    private lateinit var cfg: EngineConfig
+    private val engine = NativeEngine()
+    private val audio = AudioPipeline()
+    private val ui = Handler(Looper.getMainLooper())
+    private val inferExec = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "lfm3-infer").apply { priority = Thread.MAX_PRIORITY }
+    }
+
+    private lateinit var bgAurora: GlassBackgroundView
+    private lateinit var mainChrome: LinearLayout
+    private lateinit var statusDot: View
+    private lateinit var tvModelName: TextView
+    private lateinit var tvKvBadge: TextView
+    private lateinit var tvTelemetry: TextView
+    private lateinit var liveOrb: LiveOrbView
+    private lateinit var tvStateLabel: TextView
+    private lateinit var loadProgress: ProgressBar
+    private lateinit var captionCard: LinearLayout
+    private lateinit var tvThinkToggle: TextView
+    private lateinit var tvThinkBody: TextView
+    private lateinit var captionScroll: ScrollView
+    private lateinit var tvCaption: TextView
+    private lateinit var textComposer: LinearLayout
+    private lateinit var etPrompt: EditText
+    private lateinit var btnSend: ImageButton
+    private lateinit var modeLive: TextView
+    private lateinit var modeText: TextView
+    private lateinit var modeThink: TextView
+    private lateinit var btnMic: ImageButton
+    private lateinit var btnKeyboard: ImageButton
+
+    private lateinit var sheetOverlay: FrameLayout
+    private lateinit var tvHwInfo: TextView
+    private lateinit var btnStoragePerm: TextView
+    private lateinit var modelListContainer: LinearLayout
+    private lateinit var tuningContainer: LinearLayout
+
+    private var caps = ModelCaps()
+    private val liveLoopActive = AtomicBoolean(false)
+    private val isGenerating = AtomicBoolean(false)
+    private val voiceTurnOpen = AtomicBoolean(false)
+    private val isLoading = AtomicBoolean(false)
+
+    private val replyBuf = StringBuilder()
+    private val thinkBuf = StringBuilder()
+    private var thinkExpanded = false
+    private val rmsOut = FloatArray(1)
+
+    // Pre-allocated small ring of pre-roll frames (~200ms) so VAD never clips the first syllable!
+    private val preRollFrames = ArrayDeque<FloatArray>(6)
+    private var speechCommitted = false
+
+    private val REQ_AUDIO = 101
+    private val REQ_PICK_GGUF = 102
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.setDecorFitsSystemWindows(false)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        setContentView(R.layout.activity_main)
+
+        cfg = EngineConfig.load(this)
+        bindViews()
+        applyEdgeToEdgeInsets()
+        applyGlassBlur()
+        wireControls()
+        wireAudioCallbacks()
+
+        engine.vadConfigure(cfg.vadSensitivity, cfg.vadHangoverMs)
+        val hw = runCatching { engine.detectHardware() }.getOrDefault("arm64-v8a")
+        tvHwInfo.text = "Redmi Turbo 4 Pro • $hw"
+
+        updateModeUI()
+        updateBadges()
+        refreshTelemetry(0f, 0f, engine.getRssMb(), 0, cfg.nCtx)
+        buildTuningControls()
+        refreshModelList()
+
+        // Auto-load last selected model if it still exists on disk
+        if (cfg.modelPath.isNotEmpty() && File(cfg.modelPath).exists()) {
+            loadModelAsync()
+        } else {
+            tvStateLabel.text = "TAP TO SELECT MODEL"
+        }
+    }
+
+    private fun bindViews() {
+        bgAurora = findViewById(R.id.bgAurora)
+        mainChrome = findViewById(R.id.mainChrome)
+        statusDot = findViewById(R.id.statusDot)
+        tvModelName = findViewById(R.id.tvModelName)
+        tvKvBadge = findViewById(R.id.tvKvBadge)
+        tvTelemetry = findViewById(R.id.tvTelemetry)
+        liveOrb = findViewById(R.id.liveOrb)
+        tvStateLabel = findViewById(R.id.tvStateLabel)
+        loadProgress = findViewById(R.id.loadProgress)
+        captionCard = findViewById(R.id.captionCard)
+        tvThinkToggle = findViewById(R.id.tvThinkToggle)
+        tvThinkBody = findViewById(R.id.tvThinkBody)
+        captionScroll = findViewById(R.id.captionScroll)
+        tvCaption = findViewById(R.id.tvCaption)
+        textComposer = findViewById(R.id.textComposer)
+        etPrompt = findViewById(R.id.etPrompt)
+        btnSend = findViewById(R.id.btnSend)
+        modeLive = findViewById(R.id.modeLive)
+        modeText = findViewById(R.id.modeText)
+        modeThink = findViewById(R.id.modeThink)
+        btnMic = findViewById(R.id.btnMic)
+        btnKeyboard = findViewById(R.id.btnKeyboard)
+
+        sheetOverlay = findViewById(R.id.sheetOverlay)
+        tvHwInfo = findViewById(R.id.tvHwInfo)
+        btnStoragePerm = findViewById(R.id.btnStoragePerm)
+        modelListContainer = findViewById(R.id.modelListContainer)
+        tuningContainer = findViewById(R.id.tuningContainer)
+    }
+
+    private fun applyEdgeToEdgeInsets() {
+        val basePadH = dp(20)
+        mainChrome.setOnApplyWindowInsetsListener { v, insets ->
+            val sys = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
+            v.setPadding(basePadH, sys.top + dp(10), basePadH, sys.bottom + dp(14))
+            insets
+        }
+        sheetOverlay.setOnApplyWindowInsetsListener { v, insets ->
+            val sys = insets.getInsets(WindowInsets.Type.systemBars())
+            v.setPadding(0, sys.top, 0, sys.bottom)
+            insets
+        }
+    }
+
+    private fun applyGlassBlur() {
+        // Hardware-accelerated GPU blur on Android 12+ (minimal CPU/RAM overhead)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            bgAurora.setRenderEffect(RenderEffect.createBlurEffect(52f, 52f, Shader.TileMode.CLAMP))
+        }
+    }
+
+    private fun wireControls() {
+        findViewById<View>(R.id.modelPill).setOnClickListener { openSheet() }
+        findViewById<View>(R.id.btnSettings).setOnClickListener { openSheet() }
+        findViewById<View>(R.id.btnCloseSheet).setOnClickListener { closeSheet() }
+        sheetOverlay.setOnClickListener { closeSheet() }
+        findViewById<View>(R.id.sheetCard).setOnClickListener { /* consume */ }
+
+        liveOrb.setOnClickListener { handlePrimaryOrbAction() }
+        btnMic.setOnClickListener { handlePrimaryOrbAction() }
+
+        modeLive.setOnClickListener { selectMode(AppMode.LIVE_VOICE) }
+        modeText.setOnClickListener { selectMode(AppMode.FAST_TEXT) }
+        modeThink.setOnClickListener { selectMode(AppMode.DEEP_THINK) }
+
+        btnKeyboard.setOnClickListener {
+            val show = textComposer.visibility != View.VISIBLE
+            textComposer.visibility = if (show) View.VISIBLE else View.GONE
+            if (show) {
+                etPrompt.requestFocus()
+                getSystemService(InputMethodManager::class.java)?.showSoftInput(etPrompt, 0)
+            } else {
+                hideKeyboard()
+            }
+        }
+
+        btnSend.setOnClickListener { submitTypedPrompt() }
+        etPrompt.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEND) {
+                submitTypedPrompt()
+                true
+            } else false
+        }
+
+        tvThinkToggle.setOnClickListener {
+            thinkExpanded = !thinkExpanded
+            tvThinkBody.visibility = if (thinkExpanded) View.VISIBLE else View.GONE
+            tvThinkToggle.text = if (thinkExpanded) "Thinking trace ▴" else "Thinking trace ▾"
+        }
+
+        findViewById<View>(R.id.btnScanModels).setOnClickListener {
+            refreshModelList()
+            toast("Storage scanned")
+        }
+        findViewById<View>(R.id.btnPickFile).setOnClickListener {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }
+            startActivityForResult(intent, REQ_PICK_GGUF)
+        }
+        btnStoragePerm.setOnClickListener {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
+        }
+        findViewById<View>(R.id.btnResetKv).setOnClickListener {
+            stopLiveSession()
+            inferExec.execute {
+                engine.resetConversation()
+                ui.post {
+                    clearCaptions()
+                    refreshTelemetry(0f, 0f, engine.getRssMb(), 0, cfg.nCtx)
+                    toast("KV cache cleared")
+                }
+            }
+        }
+        findViewById<View>(R.id.btnApplyReload).setOnClickListener {
+            cfg.save(this)
+            closeSheet()
+            loadModelAsync()
+        }
+        findViewById<View>(R.id.btnUnload).setOnClickListener {
+            stopLiveSession()
+            inferExec.execute {
+                engine.unload()
+                caps = ModelCaps()
+                ui.post {
+                    updateBadges()
+                    setVisualState(GlassBackgroundView.VisualState.IDLE, "MODEL UNLOADED")
+                    refreshTelemetry(0f, 0f, engine.getRssMb(), 0, cfg.nCtx)
+                    toast("RAM freed")
+                }
+            }
+        }
+    }
+
+    private fun selectMode(mode: AppMode) {
+        if (mode == AppMode.DEEP_THINK && caps.loaded && !caps.supportsThinking) {
+            val reason = if (caps.isOmni) "LFM3-Omni is non-reasoning" else "Model lacks thinking mode"
+            toast(reason)
+            return
+        }
+        cfg.appMode = mode
+        cfg.save(this)
+        updateModeUI()
+        if (mode != AppMode.LIVE_VOICE && liveLoopActive.get()) {
+            stopLiveSession()
+        }
+        if (mode == AppMode.LIVE_VOICE) {
+            textComposer.visibility = View.GONE
+            hideKeyboard()
+            toast("Live mode: Thinking OFF for real-time voice")
+        } else if (mode == AppMode.DEEP_THINK) {
+            textComposer.visibility = View.VISIBLE
+            toast("Deep Think ON (text-only)")
+        } else {
+            textComposer.visibility = View.VISIBLE
+            toast("Fast Text: Thinking OFF")
+        }
+    }
+
+    private fun updateModeUI() {
+        fun style(tv: TextView, active: Boolean) {
+            tv.setBackgroundResource(if (active) R.drawable.glass_pill_active_bg else 0)
+            tv.setTextColor(getColor(if (active) R.color.text_primary else R.color.text_secondary))
+            tv.setTypeface(null, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+        }
+        style(modeLive, cfg.appMode == AppMode.LIVE_VOICE)
+        style(modeText, cfg.appMode == AppMode.FAST_TEXT)
+        style(modeThink, cfg.appMode == AppMode.DEEP_THINK)
+    }
+
+    private fun handlePrimaryOrbAction() {
+        if (isLoading.get()) return
+        if (!caps.loaded) {
+            openSheet()
+            return
+        }
+        // Barge-in / stop while speaking or generating
+        if (isGenerating.get() || audio.isPlaybackActive()) {
+            interruptGeneration()
+            return
+        }
+        if (!caps.hasAudioIn) {
+            toast("Load an audio mmproj for voice chat")
+            openSheet()
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_AUDIO)
+            return
+        }
+
+        if (liveLoopActive.get()) {
+            if (!cfg.handsFreeVad && voiceTurnOpen.get()) {
+                // Push-to-talk release -> commit!
+                commitCurrentVoiceTurn()
+            } else {
+                stopLiveSession()
+            }
+        } else {
+            // Force Live mode (thinking OFF) for real-time voice-to-voice!
+            if (cfg.appMode == AppMode.DEEP_THINK) {
+                cfg.appMode = AppMode.LIVE_VOICE
+                cfg.save(this)
+                updateModeUI()
+            }
+            startLiveSession()
+        }
+    }
+
+    private fun startLiveSession() {
+        engine.vadConfigure(cfg.vadSensitivity, cfg.vadHangoverMs)
+        engine.vadReset()
+        preRollFrames.clear()
+        speechCommitted = false
+        liveLoopActive.set(true)
+        btnMic.setImageResource(R.drawable.ic_stop)
+        audio.ensurePlayback(caps.audioOutRate)
+
+        if (!audio.startCapture()) {
+            liveLoopActive.set(false)
+            btnMic.setImageResource(R.drawable.ic_mic)
+            toast("Could not open microphone")
+            return
+        }
+
+        if (cfg.handsFreeVad) {
+            setVisualState(GlassBackgroundView.VisualState.LISTENING, "LISTENING")
+        } else {
+            // Push-to-talk starts capturing immediately
+            openVoiceTurnAsync()
+            setVisualState(GlassBackgroundView.VisualState.LISTENING, "SPEAK — TAP TO SEND")
+        }
+    }
+
+    private fun stopLiveSession() {
+        liveLoopActive.set(false)
+        engine.cancel()
+        audio.stopCapture()
+        audio.flushPlayback()
+        if (voiceTurnOpen.getAndSet(false)) {
+            inferExec.execute { engine.abortVoiceInput() }
+        }
+        preRollFrames.clear()
+        btnMic.setImageResource(R.drawable.ic_mic)
+        setVisualState(
+            GlassBackgroundView.VisualState.IDLE,
+            if (caps.loaded) "TAP TO SPEAK" else "TAP TO SELECT MODEL"
+        )
+    }
+
+    private fun interruptGeneration() {
+        engine.cancel()
+        audio.flushPlayback()
+        isGenerating.set(false)
+        if (liveLoopActive.get()) {
+            engine.vadReset()
+            speechCommitted = false
+            setVisualState(GlassBackgroundView.VisualState.LISTENING, "LISTENING")
+        } else {
+            setVisualState(GlassBackgroundView.VisualState.IDLE, "TAP TO SPEAK")
+        }
+    }
+
+    private fun wireAudioCallbacks() {
+        audio.onOutputRms = { rms ->
+            ui.post {
+                liveOrb.setAudioLevel(rms)
+                bgAurora.setEnergy(rms)
+            }
+        }
+        audio.onPlaybackDrained = {
+            ui.post {
+                if (liveLoopActive.get() && !isGenerating.get()) {
+                    engine.vadReset()
+                    speechCommitted = false
+                    setVisualState(GlassBackgroundView.VisualState.LISTENING, "LISTENING")
+                } else if (!isGenerating.get()) {
+                    setVisualState(
+                        GlassBackgroundView.VisualState.IDLE,
+                        if (caps.loaded) "TAP TO SPEAK" else "TAP TO SELECT MODEL"
+                    )
+                }
+            }
+        }
+        audio.onCaptureFrame = capture@{ f32, n ->
+            if (!liveLoopActive.get()) return@capture
+            val copy = f32.copyOf(n)
+
+            if (!cfg.handsFreeVad) {
+                // Push-to-talk mode: compute simple RMS for orb & stream directly
+                var sum = 0.0
+                for (i in 0 until n) sum += (copy[i] * copy[i]).toDouble()
+                val rms = kotlin.math.sqrt(sum / n).toFloat()
+                ui.post {
+                    liveOrb.setAudioLevel(rms)
+                    bgAurora.setEnergy(rms)
+                }
+                if (voiceTurnOpen.get()) {
+                    inferExec.execute {
+                        engine.pushVoicePcm(copy, n, AudioPipeline.CAPTURE_RATE)
+                    }
+                }
+                return@capture
+            }
+
+            // Hands-free Gemini-Live VAD mode
+            val vadState = engine.vadProcess(copy, n, AudioPipeline.CAPTURE_RATE, rmsOut)
+            val rms = rmsOut[0]
+
+            if (!isGenerating.get() && !audio.isPlaybackActive()) {
+                ui.post {
+                    liveOrb.setAudioLevel(rms)
+                    bgAurora.setEnergy(rms)
+                }
+            }
+
+            when (vadState) {
+                NativeEngine.VAD_SILENCE -> {
+                    if (!voiceTurnOpen.get()) {
+                        if (preRollFrames.size >= 5) preRollFrames.removeFirst()
+                        preRollFrames.addLast(copy)
+                    }
+                }
+                NativeEngine.VAD_START -> {
+                    // Barge-in! If model is currently speaking/thinking, cancel immediately
+                    if (isGenerating.get() || audio.isPlaybackActive()) {
+                        ui.post { interruptGeneration() }
+                    }
+                    speechCommitted = false
+                    val preRoll = preRollFrames.toList()
+                    preRollFrames.clear()
+                    openVoiceTurnAsync(preRoll, copy)
+                    ui.post { setVisualState(GlassBackgroundView.VisualState.LISTENING, "LISTENING") }
+                }
+                NativeEngine.VAD_ONGOING -> {
+                    if (voiceTurnOpen.get() && !speechCommitted) {
+                        inferExec.execute {
+                            engine.pushVoicePcm(copy, n, AudioPipeline.CAPTURE_RATE)
+                        }
+                    }
+                }
+                NativeEngine.VAD_END -> {
+                    if (voiceTurnOpen.get() && !speechCommitted) {
+                        speechCommitted = true
+                        commitCurrentVoiceTurn()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun openVoiceTurnAsync(preRoll: List<FloatArray> = emptyList(), first: FloatArray? = null) {
+        if (!voiceTurnOpen.compareAndSet(false, true)) return
+        inferExec.execute {
+            val err = engine.beginVoiceTurn(cfg)
+            if (err != null) {
+                voiceTurnOpen.set(false)
+                ui.post { toast(err) }
+                return@execute
+            }
+            for (frame in preRoll) {
+                engine.pushVoicePcm(frame, frame.size, AudioPipeline.CAPTURE_RATE)
+            }
+            if (first != null) {
+                engine.pushVoicePcm(first, first.size, AudioPipeline.CAPTURE_RATE)
+            }
+        }
+    }
+
+    private fun commitCurrentVoiceTurn() {
+        if (!voiceTurnOpen.getAndSet(false)) return
+        isGenerating.set(true)
+        ui.post {
+            clearCaptions()
+            setVisualState(GlassBackgroundView.VisualState.THINKING, "THINKING")
+        }
+        inferExec.execute {
+            engine.commitVoiceTurn(cfg, makeStreamListener())
+        }
+    }
+
+    private fun submitTypedPrompt() {
+        val text = etPrompt.text.toString().trim()
+        if (text.isEmpty()) return
+        if (!caps.loaded) {
+            openSheet()
+            return
+        }
+        if (isGenerating.get()) {
+            interruptGeneration()
+        }
+        etPrompt.setText("")
+        hideKeyboard()
+        clearCaptions()
+        isGenerating.set(true)
+        setVisualState(
+            GlassBackgroundView.VisualState.THINKING,
+            if (cfg.appMode == AppMode.DEEP_THINK) "REASONING" else "THINKING"
+        )
+        inferExec.execute {
+            engine.runTextTurn(text, cfg, makeStreamListener())
+        }
+    }
+
+    private fun makeStreamListener() = object : NativeEngine.StreamListener {
+        private var switchedToSpeaking = false
+
+        override fun onText(utf8Bytes: ByteArray, isThinking: Boolean) {
+            val chunk = String(utf8Bytes, Charsets.UTF_8)
+            ui.post {
+                captionCard.visibility = View.VISIBLE
+                if (isThinking) {
+                    thinkBuf.append(chunk)
+                    tvThinkToggle.visibility = View.VISIBLE
+                    tvThinkBody.text = thinkBuf.toString()
+                    if (!thinkExpanded) {
+                        tvThinkToggle.text = "Thinking… ▾"
+                    }
+                } else {
+                    replyBuf.append(chunk)
+                    tvCaption.text = replyBuf.toString()
+                    if (thinkBuf.isNotEmpty() && !thinkExpanded) {
+                        tvThinkToggle.text = "Thinking trace ▾"
+                    }
+                    captionScroll.post { captionScroll.fullScroll(View.FOCUS_DOWN) }
+                }
+            }
+        }
+
+        override fun onAudio(pcm: FloatArray, sampleRate: Int) {
+            audio.enqueueAudio(pcm, sampleRate)
+            if (!switchedToSpeaking) {
+                switchedToSpeaking = true
+                ui.post { setVisualState(GlassBackgroundView.VisualState.SPEAKING, "SPEAKING") }
+            }
+        }
+
+        override fun onStats(
+            prefillTokS: Float, decodeTokS: Float, ttfaMs: Float,
+            rssMb: Float, nPast: Int, nCtx: Int, nDecoded: Int
+        ) {
+            ui.post { refreshTelemetry(decodeTokS, ttfaMs, rssMb, nPast, nCtx) }
+        }
+
+        override fun onDone(cancelled: Boolean, errorUtf8: ByteArray) {
+            isGenerating.set(false)
+            val err = String(errorUtf8, Charsets.UTF_8)
+            ui.post {
+                if (err.isNotEmpty() && !cancelled) {
+                    toast(err)
+                }
+                if (!audio.isPlaybackActive()) {
+                    if (liveLoopActive.get()) {
+                        engine.vadReset()
+                        speechCommitted = false
+                        setVisualState(GlassBackgroundView.VisualState.LISTENING, "LISTENING")
+                    } else {
+                        setVisualState(GlassBackgroundView.VisualState.IDLE, "TAP TO SPEAK")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun loadModelAsync() {
+        if (cfg.modelPath.isEmpty()) {
+            openSheet()
+            return
+        }
+        if (!File(cfg.modelPath).exists()) {
+            toast("Model file not found")
+            openSheet()
+            return
+        }
+        if (isLoading.getAndSet(true)) return
+        stopLiveSession()
+        loadProgress.visibility = View.VISIBLE
+        loadProgress.progress = 2
+        setVisualState(GlassBackgroundView.VisualState.THINKING, "LOADING MODEL")
+
+        inferExec.execute {
+            val res = engine.load(cfg, object : NativeEngine.ProgressListener {
+                override fun onProgress(progress: Float) {
+                    ui.post { loadProgress.progress = (progress * 100).toInt().coerceIn(0, 100) }
+                }
+            })
+            val newCaps = engine.getCaps()
+            isLoading.set(false)
+            ui.post {
+                loadProgress.visibility = View.GONE
+                caps = newCaps
+                if (res.startsWith("ERR:")) {
+                    setVisualState(GlassBackgroundView.VisualState.IDLE, "LOAD FAILED")
+                    toast(res.removePrefix("ERR:"))
+                } else {
+                    if (res.startsWith("WARN:")) toast(res.removePrefix("WARN:"))
+                    updateBadges()
+                    refreshTelemetry(0f, 0f, engine.getRssMb(), 0, caps.nCtx)
+                    // Default to Live Voice when audio mmproj is loaded, else Fast Text
+                    if (caps.hasAudioIn && caps.hasAudioOut) {
+                        cfg.appMode = AppMode.LIVE_VOICE
+                    } else if (cfg.appMode == AppMode.LIVE_VOICE) {
+                        cfg.appMode = AppMode.FAST_TEXT
+                    }
+                    updateModeUI()
+                    setVisualState(
+                        GlassBackgroundView.VisualState.IDLE,
+                        if (caps.hasAudioIn && caps.hasAudioOut) "TAP TO SPEAK" else "TEXT READY"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun updateBadges() {
+        if (caps.loaded) {
+            val name = File(cfg.modelPath).name.removeSuffix(".gguf")
+                .replace("LFM3-", "", ignoreCase = true)
+            tvModelName.text = name
+            statusDot.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(getColor(if (caps.hasAudioOut) R.color.accent_green else R.color.accent_cyan))
+            }
+        } else {
+            tvModelName.text = "Select LFM3 Model"
+            statusDot.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(getColor(R.color.text_muted))
+            }
+        }
+        tvKvBadge.text = "${cfg.kvQuant.label}•${cfg.nCtx / 1024}K"
+    }
+
+    private fun refreshTelemetry(tokS: Float, ttfaMs: Float, rssMb: Float, nPast: Int, nCtx: Int) {
+        val ttfa = if (ttfaMs > 0f) "${ttfaMs.toInt()}ms" else "--ms"
+        val ctxStr = if (nCtx > 0) "$nPast/${nCtx / 1024}K" else "--"
+        tvTelemetry.text = String.format("%.1f tok/s  •  %s  •  %.0fMB  •  %s", tokS, ttfa, rssMb, ctxStr)
+    }
+
+    private fun setVisualState(s: GlassBackgroundView.VisualState, label: String) {
+        bgAurora.setVisualState(s)
+        liveOrb.setState(s)
+        tvStateLabel.text = label
+    }
+
+    private fun clearCaptions() {
+        replyBuf.setLength(0)
+        thinkBuf.setLength(0)
+        thinkExpanded = false
+        tvCaption.text = ""
+        tvThinkBody.text = ""
+        tvThinkBody.visibility = View.GONE
+        tvThinkToggle.visibility = View.GONE
+        captionCard.visibility = View.GONE
+    }
+
+    private fun openSheet() {
+        btnStoragePerm.visibility = if (!Environment.isExternalStorageManager()) View.VISIBLE else View.GONE
+        refreshModelList()
+        buildTuningControls()
+        sheetOverlay.visibility = View.VISIBLE
+    }
+
+    private fun closeSheet() {
+        sheetOverlay.visibility = View.GONE
+    }
+
+    private fun refreshModelList() {
+        modelListContainer.removeAllViews()
+        val found = ModelDiscovery.scan(this)
+        if (found.isEmpty()) {
+            val empty = TextView(this).apply {
+                text = "No .gguf models found yet. Download from Hugging Face into /sdcard/Download or tap Import GGUF."
+                setTextColor(getColor(R.color.text_secondary))
+                textSize = 12f
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                setBackgroundResource(R.drawable.glass_card_bg)
+            }
+            modelListContainer.addView(empty)
+            return
+        }
+        for (m in found) {
+            val selected = m.backbone.absolutePath == cfg.modelPath
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundResource(if (selected) R.drawable.glass_pill_active_bg else R.drawable.glass_card_bg)
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) }
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    cfg.modelPath = m.backbone.absolutePath
+                    cfg.mmprojPath = m.mmproj?.absolutePath ?: ""
+                    cfg.save(this@MainActivity)
+                    refreshModelList()
+                    toast("Selected ${m.displayName}")
+                }
+            }
+            val title = TextView(this).apply {
+                text = m.displayName
+                setTextColor(getColor(R.color.text_primary))
+                textSize = 13f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+            }
+            val pairInfo = if (m.mmproj != null) {
+                "${m.sizeMb} MB + ${m.mmproj.name} (${m.mmprojSizeMb} MB)"
+            } else {
+                "${m.sizeMb} MB • Text-only (no mmproj found)"
+            }
+            val sub = TextView(this).apply {
+                text = pairInfo
+                setTextColor(getColor(if (m.hasVoicePack) R.color.accent_teal else R.color.text_secondary))
+                textSize = 11f
+            }
+            card.addView(title)
+            card.addView(sub)
+            modelListContainer.addView(card)
+        }
+    }
+
+    private fun buildTuningControls() {
+        tuningContainer.removeAllViews()
+
+        fun addSection(label: String) {
+            val tv = TextView(this).apply {
+                text = label
+                setTextColor(getColor(R.color.text_muted))
+                textSize = 11f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(12); bottomMargin = dp(6) }
+            }
+            tuningContainer.addView(tv)
+        }
+
+        fun addChipRow(items: List<Pair<String, Boolean>>, onPick: (Int) -> Unit) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            items.forEachIndexed { idx, (label, active) ->
+                val chip = TextView(this).apply {
+                    text = label
+                    gravity = Gravity.CENTER
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    setTextColor(getColor(if (active) R.color.text_primary else R.color.text_secondary))
+                    setTypeface(null, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+                    setBackgroundResource(if (active) R.drawable.glass_pill_active_bg else R.drawable.glass_pill_bg)
+                    setPadding(dp(8), dp(9), dp(8), dp(9))
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (idx > 0) marginStart = dp(6)
+                    }
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        onPick(idx)
+                        buildTuningControls()
+                    }
+                }
+                row.addView(chip)
+            }
+            tuningContainer.addView(row)
+        }
+
+        // Hardware presets for Redmi Turbo 4 Pro
+        addSection("REDMI TURBO 4 PRO PRESET (SM8735)")
+        addChipRow(HardwarePreset.values().map { it.label to (cfg.presetId == it.id) }) { idx ->
+            cfg.applyPreset(HardwarePreset.values()[idx])
+            cfg.save(this)
+            updateBadges()
+        }
+
+        // KV Cache Quantization (supports Q4_0 / Q8_0 / F16 with Flash Attn!)
+        addSection("KV CACHE QUANTIZATION (FLASH ATTN ON)")
+        addChipRow(KvQuant.values().map { "${it.label} (${it.hint})" to (cfg.kvQuant == it) }) { idx ->
+            cfg.kvQuant = KvQuant.values()[idx]
+            cfg.save(this)
+            updateBadges()
+        }
+
+        // Context size
+        addSection("CONTEXT WINDOW")
+        addChipRow(EngineConfig.CONTEXT_SIZES.map { "${it / 1024}K" to (cfg.nCtx == it) }) { idx ->
+            cfg.nCtx = EngineConfig.CONTEXT_SIZES[idx]
+            cfg.save(this)
+            updateBadges()
+        }
+
+        // Threading
+        addSection("DECODE THREADS (PINNED TO X4 + A720)")
+        val tOptions = intArrayOf(2, 3, 4, 6, 8)
+        addChipRow(tOptions.map { "${it}T" to (cfg.nThreads == it) }) { idx ->
+            cfg.nThreads = tOptions[idx]
+            cfg.nThreadsBatch = (cfg.nThreads + 2).coerceAtMost(8)
+            cfg.save(this)
+        }
+
+        // Core pinning + mmap
+        addSection("MEMORY & SCHEDULING")
+        addChipRow(listOf(
+            "Core Pin: ${if (cfg.pinCores) "ON" else "OFF"}" to cfg.pinCores,
+            "mmap: ${if (cfg.useMmap) "ON" else "OFF"}" to cfg.useMmap
+        )) { idx ->
+            if (idx == 0) cfg.pinCores = !cfg.pinCores else cfg.useMmap = !cfg.useMmap
+            cfg.save(this)
+        }
+
+        // Voice / VAD controls
+        addSection("VOICE INTERACTION")
+        addChipRow(listOf(
+            "Hands-Free VAD" to cfg.handsFreeVad,
+            "Push-to-Talk" to !cfg.handsFreeVad
+        )) { idx ->
+            cfg.handsFreeVad = (idx == 0)
+            cfg.save(this)
+        }
+
+        addSection("VAD SILENCE HANGOVER")
+        val vadTimes = intArrayOf(550, 750, 1100)
+        addChipRow(listOf(
+            "550ms Snappy" to (cfg.vadHangoverMs == 550),
+            "750ms Balanced" to (cfg.vadHangoverMs == 750),
+            "1.1s Relaxed" to (cfg.vadHangoverMs == 1100)
+        )) { idx ->
+            cfg.vadHangoverMs = vadTimes[idx]
+            engine.vadConfigure(cfg.vadSensitivity, cfg.vadHangoverMs)
+            cfg.save(this)
+        }
+
+        addSection("VOICE GENDER")
+        addChipRow(listOf(
+            "Female" to (cfg.voice == "female"),
+            "Male" to (cfg.voice == "male")
+        )) { idx ->
+            cfg.voice = if (idx == 0) "female" else "male"
+            cfg.save(this)
+        }
+
+        addSection("SYSTEM PROMPT")
+        val etSys = EditText(this).apply {
+            setText(cfg.systemPrompt)
+            setTextColor(getColor(R.color.text_primary))
+            setHintTextColor(getColor(R.color.text_muted))
+            textSize = 12.5f
+            setBackgroundResource(R.drawable.glass_card_bg)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setOnFocusChangeListener { _, hasFocus ->
+                if (!hasFocus) {
+                    cfg.systemPrompt = text.toString().trim()
+                    cfg.save(this@MainActivity)
+                }
+            }
+        }
+        tuningContainer.addView(etSys)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_AUDIO && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            handlePrimaryOrbAction()
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_PICK_GGUF && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            importGgufFromUri(uri)
+        }
+    }
+
+    private fun importGgufFromUri(uri: Uri) {
+        val fileName = queryDisplayName(uri) ?: "model.gguf"
+        val destDir = getExternalFilesDir("models") ?: filesDir
+        if (!destDir.exists()) destDir.mkdirs()
+        val dest = File(destDir, fileName)
+        toast("Copying $fileName…")
+        inferExec.execute {
+            runCatching {
+                contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(dest).use { out -> input.copyTo(out, 256 * 1024) }
+                }
+            }.onSuccess {
+                if (!fileName.lowercase().startsWith("mmproj")) {
+                    cfg.modelPath = dest.absolutePath
+                    cfg.mmprojPath = ModelDiscovery.findMmprojForPath(this, dest.absolutePath)
+                } else {
+                    cfg.mmprojPath = dest.absolutePath
+                }
+                cfg.save(this)
+                ui.post {
+                    refreshModelList()
+                    toast("Imported $fileName")
+                }
+            }.onFailure { e ->
+                ui.post { toast("Import failed: ${e.message}") }
+            }
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String? {
+        return runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull()
+    }
+
+    private fun hideKeyboard() {
+        currentFocus?.let {
+            getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(it.windowToken, 0)
+        }
+    }
+
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    override fun onResume() {
+        super.onResume()
+        if (sheetOverlay.visibility == View.VISIBLE) {
+            btnStoragePerm.visibility = if (!Environment.isExternalStorageManager()) View.VISIBLE else View.GONE
+            refreshModelList()
+        }
+    }
+
+    override fun onDestroy() {
+        stopLiveSession()
+        audio.release()
+        inferExec.execute { engine.unload() }
+        inferExec.shutdown()
+        super.onDestroy()
+    }
+}

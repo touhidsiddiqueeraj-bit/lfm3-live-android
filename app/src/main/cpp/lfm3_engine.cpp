@@ -1,0 +1,1061 @@
+#include "lfm3_engine.h"
+#include "cpu_topology.h"
+
+#include "ggml.h"
+#include "ggml-cpu.h"
+#include "llama.h"
+#include "mtmd.h"
+#include "mtmd-helper.h"
+
+#include <android/log.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <random>
+
+#define LOG_TAG "LFM3Voice"
+#define ALOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
+#define ALOGW(...) __android_log_print(ANDROID_LOG_WARN,  LOG_TAG, __VA_ARGS__)
+#define ALOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+namespace lfm3 {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double ms_since(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+// Validate complete UTF-8 prefix so we never split a multi-byte sequence across streaming callbacks.
+size_t utf8_valid_prefix_len(const std::string & s) {
+    size_t i = 0;
+    const size_t n = s.size();
+    while (i < n) {
+        const uint8_t c = (uint8_t) s[i];
+        size_t len = 0;
+        if ((c & 0x80) == 0x00)      len = 1;
+        else if ((c & 0xE0) == 0xC0) len = 2;
+        else if ((c & 0xF0) == 0xE0) len = 3;
+        else if ((c & 0xF8) == 0xF0) len = 4;
+        else { i++; continue; }
+        if (i + len > n) break; // incomplete trailing codepoint
+        i += len;
+    }
+    return i;
+}
+
+std::string to_lower(std::string s) {
+    for (char & c : s) {
+        if (c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
+    }
+    return s;
+}
+
+void ggml_android_log(enum ggml_log_level level, const char * text, void * /*user_data*/) {
+    if (!text) return;
+    int prio = ANDROID_LOG_DEBUG;
+    if (level == GGML_LOG_LEVEL_ERROR) prio = ANDROID_LOG_ERROR;
+    else if (level == GGML_LOG_LEVEL_WARN) prio = ANDROID_LOG_WARN;
+    else if (level == GGML_LOG_LEVEL_INFO) prio = ANDROID_LOG_INFO;
+    else return; // silence spammy DEBUG logs for speed
+    __android_log_write(prio, "llama.cpp", text);
+}
+
+// Streaming splitter for <think>...</think> blocks
+class ThinkStreamParser {
+public:
+    void reset(bool start_in_thinking) {
+        in_think_ = start_in_thinking;
+        buf_.clear();
+    }
+
+    void push(const std::string & chunk, const std::function<void(const std::string &, bool)> & emit) {
+        if (!emit) return;
+        buf_ += chunk;
+        const std::string open_tag  = "<think>";
+        const std::string close_tag = "</think>";
+
+        while (!buf_.empty()) {
+            const std::string & tag = in_think_ ? close_tag : open_tag;
+            size_t pos = buf_.find(tag);
+            if (pos != std::string::npos) {
+                if (pos > 0) emit(buf_.substr(0, pos), in_think_);
+                buf_.erase(0, pos + tag.size());
+                in_think_ = !in_think_;
+                // Trim leading newlines immediately after </think>
+                if (!in_think_) {
+                    while (!buf_.empty() && (buf_[0] == '\n' || buf_[0] == '\r')) {
+                        buf_.erase(0, 1);
+                    }
+                }
+                continue;
+            }
+            // Keep trailing bytes that could be a partial tag prefix
+            size_t hold = 0;
+            for (size_t k = std::min(tag.size() - 1, buf_.size()); k > 0; k--) {
+                if (tag.compare(0, k, buf_, buf_.size() - k, k) == 0) {
+                    hold = k;
+                    break;
+                }
+            }
+            size_t safe_len = buf_.size() - hold;
+            if (safe_len == 0) break;
+            // Also keep incomplete UTF-8 sequences buffered
+            std::string prefix = buf_.substr(0, safe_len);
+            size_t valid_len = utf8_valid_prefix_len(prefix);
+            if (valid_len == 0) break;
+            emit(buf_.substr(0, valid_len), in_think_);
+            buf_.erase(0, valid_len);
+            break;
+        }
+    }
+
+    void flush(const std::function<void(const std::string &, bool)> & emit) {
+        if (!emit || buf_.empty()) return;
+        size_t valid_len = utf8_valid_prefix_len(buf_);
+        if (valid_len > 0) {
+            emit(buf_.substr(0, valid_len), in_think_);
+        }
+        buf_.clear();
+    }
+
+private:
+    bool in_think_ = false;
+    std::string buf_;
+};
+
+std::string build_system_prompt(const TurnParams & p, const ModelCapabilities & caps, bool use_voice_out) {
+    std::string out;
+    if (use_voice_out && caps.has_audio_out) {
+        // LFM3-Audio / Omni interleaved real-time speech-to-speech prompt
+        out = "Respond with interleaved text and audio.";
+        if (!p.language.empty() || !p.voice.empty()) {
+            out += " Speak";
+            if (!p.language.empty()) out += " in " + p.language;
+            std::string v = to_lower(p.voice);
+            if (v == "female" || v == "male") out += " using a " + v + " voice";
+            out += ".";
+        }
+        if (!p.system_prompt.empty()) {
+            out += "\n" + p.system_prompt;
+        }
+    } else {
+        out = p.system_prompt.empty() ? "You are a helpful, concise assistant." : p.system_prompt;
+    }
+    return out;
+}
+
+std::vector<llama_token> tokenize_str(const llama_vocab * vocab, const std::string & text, bool parse_special = true) {
+    if (text.empty()) return {};
+    std::vector<llama_token> toks(text.size() + 16);
+    int n = llama_tokenize(vocab, text.c_str(), (int32_t) text.size(),
+                           toks.data(), (int32_t) toks.size(), false, parse_special);
+    if (n < 0) {
+        toks.resize((size_t) (-n) + 8);
+        n = llama_tokenize(vocab, text.c_str(), (int32_t) text.size(),
+                           toks.data(), (int32_t) toks.size(), false, parse_special);
+    }
+    if (n <= 0) return {};
+    toks.resize((size_t) n);
+    return toks;
+}
+
+std::string token_to_piece(const llama_vocab * vocab, llama_token tok) {
+    if (llama_vocab_is_control(vocab, tok)) return {};
+    char buf[128];
+    int n = llama_token_to_piece(vocab, tok, buf, sizeof(buf), 0, false);
+    if (n < 0) {
+        std::string big((size_t) (-n), '\0');
+        n = llama_token_to_piece(vocab, tok, big.data(), (int32_t) big.size(), 0, false);
+        if (n <= 0) return {};
+        big.resize((size_t) n);
+        return big;
+    }
+    return n > 0 ? std::string(buf, (size_t) n) : std::string();
+}
+
+llama_sampler * create_sampler(const llama_vocab * vocab, const TurnParams & p, const std::vector<llama_logit_bias> & biases) {
+    auto sparams = llama_sampler_chain_default_params();
+    sparams.no_perf = true;
+    llama_sampler * smpl = llama_sampler_chain_init(sparams);
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+
+    if (!biases.empty()) {
+        llama_sampler_chain_add(smpl, llama_sampler_init_logit_bias(
+            n_vocab, (int32_t) biases.size(), biases.data()));
+    }
+    if (p.repeat_penalty > 1.01f) {
+        llama_sampler_chain_add(smpl, llama_sampler_init_penalties(
+            n_vocab, 64, p.repeat_penalty, 0.0f, 0.0f));
+    }
+    if (p.text_temp <= 0.001f) {
+        llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+    } else {
+        if (p.text_top_k > 0) {
+            llama_sampler_chain_add(smpl, llama_sampler_init_top_k(p.text_top_k));
+        }
+        if (p.text_top_p > 0.0f && p.text_top_p < 1.0f) {
+            llama_sampler_chain_add(smpl, llama_sampler_init_top_p(p.text_top_p, 1));
+        }
+        llama_sampler_chain_add(smpl, llama_sampler_init_temp(p.text_temp));
+        llama_sampler_chain_add(smpl, llama_sampler_init_dist((uint32_t) std::random_device{}()));
+    }
+    return smpl;
+}
+
+ggml_type map_kv_type(KvCacheType t) {
+    switch (t) {
+        case KvCacheType::Q4_0: return GGML_TYPE_Q4_0;
+        case KvCacheType::Q8_0: return GGML_TYPE_Q8_0;
+        case KvCacheType::F16:  return GGML_TYPE_F16;
+    }
+    return GGML_TYPE_Q8_0;
+}
+
+struct LoadProgressState {
+    std::function<void(float)> cb;
+    float base = 0.0f;
+    float span = 1.0f;
+};
+
+bool llama_progress_trampoline(float progress, void * user_data) {
+    auto * st = static_cast<LoadProgressState *>(user_data);
+    if (st && st->cb) {
+        st->cb(st->base + progress * st->span);
+    }
+    return true;
+}
+
+bool abort_trampoline(void * user_data) {
+    auto * flag = static_cast<std::atomic<bool> *>(user_data);
+    return flag && flag->load(std::memory_order_relaxed);
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Adaptive Energy + Zero-Crossing VAD
+// ---------------------------------------------------------------------------
+
+void EnergyVad::configure(float sensitivity_0_to_1, int hangover_ms) {
+    float s = std::max(0.0f, std::min(1.0f, sensitivity_0_to_1));
+    // Higher sensitivity -> lower threshold multiplier and lower floor
+    threshold_mul_ = 4.5f - s * 2.3f; // 4.5 .. 2.2
+    min_rms_       = 0.025f - s * 0.017f; // 0.025 .. 0.008
+    hangover_ms_   = std::max(300, std::min(2000, hangover_ms));
+}
+
+void EnergyVad::reset() {
+    in_speech_  = false;
+    speech_ms_  = 0.0f;
+    silence_ms_ = 0.0f;
+}
+
+int EnergyVad::process(const float * pcm, int32_t n_samples, int sample_rate, float * out_rms) {
+    if (!pcm || n_samples <= 0 || sample_rate <= 0) {
+        if (out_rms) *out_rms = 0.0f;
+        return 0;
+    }
+    double sum_sq = 0.0;
+    int zero_crossings = 0;
+    float prev = pcm[0];
+    for (int32_t i = 0; i < n_samples; i++) {
+        float v = pcm[i];
+        sum_sq += (double) v * (double) v;
+        if ((prev >= 0.0f && v < 0.0f) || (prev < 0.0f && v >= 0.0f)) {
+            zero_crossings++;
+        }
+        prev = v;
+    }
+    float rms = (float) std::sqrt(sum_sq / (double) n_samples);
+    if (out_rms) *out_rms = rms;
+
+    float frame_ms = (1000.0f * (float) n_samples) / (float) sample_rate;
+    float zcr = (float) zero_crossings / (float) n_samples;
+    // Reject pure ultra-high-frequency hiss/clicks while keeping fricatives
+    bool plausible_voice = (zcr < 0.45f);
+    float threshold = std::max(min_rms_, noise_floor_ * threshold_mul_);
+    bool active = plausible_voice && (rms >= threshold);
+
+    if (!in_speech_) {
+        // Track ambient noise floor slowly when quiet
+        if (rms < threshold) {
+            noise_floor_ = noise_floor_ * 0.96f + rms * 0.04f;
+            noise_floor_ = std::max(0.002f, std::min(0.04f, noise_floor_));
+        }
+        if (active) {
+            speech_ms_ += frame_ms;
+            if (speech_ms_ >= 90.0f) { // require ~90ms sustained voice to prevent pops
+                in_speech_  = true;
+                silence_ms_ = 0.0f;
+                return 2; // speech started
+            }
+        } else {
+            speech_ms_ = std::max(0.0f, speech_ms_ - frame_ms * 0.5f);
+        }
+        return 0;
+    }
+
+    if (active) {
+        silence_ms_ = 0.0f;
+        return 1;
+    }
+    silence_ms_ += frame_ms;
+    if (silence_ms_ >= (float) hangover_ms_) {
+        in_speech_  = false;
+        speech_ms_  = 0.0f;
+        silence_ms_ = 0.0f;
+        return 3; // speech ended -> commit turn!
+    }
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Lfm3Engine::Impl
+// ---------------------------------------------------------------------------
+
+struct Lfm3Engine::Impl {
+    std::mutex mutex;
+    std::atomic<bool> cancel_requested{false};
+    std::atomic<bool> loaded{false};
+
+    CpuTopology topo;
+    LoadConfig cfg;
+    ModelCapabilities caps;
+
+    llama_model   * model = nullptr;
+    llama_context * lctx  = nullptr;
+    const llama_vocab * vocab = nullptr;
+    mtmd_context  * mctx  = nullptr;
+
+    ggml_threadpool_t pool_decode = nullptr;
+    ggml_threadpool_t pool_batch  = nullptr;
+
+    mtmd_helper::gen_audio   gen;
+    mtmd::audio_stream_ptr   stream;
+    mtmd_helper::resampler_ptr resampler;
+    int32_t last_in_rate = 0;
+
+    int32_t n_past = 0;
+    int32_t n_turns = 0;
+    bool    turn_open = false;
+    bool    need_assistant_footer = false;
+    bool    active_system_voice_mode = false;
+    std::string active_system_prompt;
+
+    std::vector<float> h_state;
+    TurnStats stats;
+
+    void resume_pools() {
+        if (pool_decode) ggml_threadpool_resume(pool_decode);
+        if (pool_batch && pool_batch != pool_decode) ggml_threadpool_resume(pool_batch);
+    }
+
+    void pause_pools() {
+        if (pool_decode) ggml_threadpool_pause(pool_decode);
+        if (pool_batch && pool_batch != pool_decode) ggml_threadpool_pause(pool_batch);
+    }
+
+    bool decode_tokens(const llama_token * toks, int32_t n, bool logits_last, std::string & err) {
+        if (!toks || n <= 0) return true;
+        if (n_past + n >= cfg.n_ctx) {
+            err = "Context limit reached (" + std::to_string(cfg.n_ctx) + " tokens). Tap Reset KV.";
+            return false;
+        }
+        const int32_t max_b = llama_n_batch(lctx);
+        llama_batch_ext * batch = llama_batch_ext_init(lctx);
+        if (!batch) {
+            err = "Failed to allocate llama_batch_ext";
+            return false;
+        }
+        for (int32_t off = 0; off < n; off += max_b) {
+            int32_t cur = std::min(max_b, n - off);
+            llama_batch_ext_clear(batch);
+            for (int32_t i = 0; i < cur; i++) {
+                int32_t idx = llama_batch_ext_add_token(batch, 0, toks[off + i]);
+                if (idx < 0) {
+                    llama_batch_ext_free(batch);
+                    err = "Batch token add failed";
+                    return false;
+                }
+                llama_pos pos = n_past + off + i;
+                llama_batch_ext_set_pos(batch, idx, &pos);
+                if (logits_last && (off + i == n - 1)) {
+                    llama_batch_ext_set_output_logits(batch, idx, true);
+                }
+            }
+            int32_t rc = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch);
+            if (rc != 0) {
+                llama_batch_ext_free(batch);
+                err = cancel_requested.load() ? "Cancelled" : "Decode failed (rc=" + std::to_string(rc) + ")";
+                return false;
+            }
+        }
+        llama_batch_ext_free(batch);
+        n_past += n;
+        return true;
+    }
+
+    bool decode_embd_rows(const float * rows, int32_t n_rows, std::string & err) {
+        if (!rows || n_rows <= 0) return true;
+        if (n_past + n_rows >= cfg.n_ctx) {
+            err = "Context limit reached while streaming audio. Tap Reset KV.";
+            return false;
+        }
+        const int32_t n_embd = llama_model_n_embd_inp(model);
+        const int32_t max_b = llama_n_batch(lctx);
+        llama_batch_ext * batch = llama_batch_ext_init(lctx);
+        if (!batch) {
+            err = "Failed to allocate llama_batch_ext";
+            return false;
+        }
+        for (int32_t off = 0; off < n_rows; off += max_b) {
+            int32_t cur = std::min(max_b, n_rows - off);
+            llama_batch_ext_clear(batch);
+            for (int32_t i = 0; i < cur; i++) {
+                llama_embd e = { rows + (size_t) (off + i) * (size_t) n_embd, 1, (size_t) n_embd };
+                int32_t idx = llama_batch_ext_add_embd(batch, 0, e);
+                if (idx < 0) {
+                    llama_batch_ext_free(batch);
+                    err = "Batch embd add failed";
+                    return false;
+                }
+                llama_pos pos_arr[GGML_MROPE_SECTIONS];
+                llama_pos pos = n_past + off + i;
+                std::fill(pos_arr, pos_arr + GGML_MROPE_SECTIONS, pos);
+                llama_batch_ext_set_pos(batch, idx, pos_arr);
+            }
+            int32_t rc = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch);
+            if (rc != 0) {
+                llama_batch_ext_free(batch);
+                err = cancel_requested.load() ? "Cancelled" : "Audio embedding decode failed";
+                return false;
+            }
+        }
+        llama_batch_ext_free(batch);
+        n_past += n_rows;
+        return true;
+    }
+
+    bool drain_audio_stream(std::string & err) {
+        if (!stream) return true;
+        while (true) {
+            int32_t n = mtmd_audio_stream_step(stream.get(), LLAMA_TOKEN_NULL);
+            if (n == -2) {
+                err = "Audio encoder stream error";
+                return false;
+            }
+            if (n <= 0) return true;
+            if (mtmd_audio_stream_is_seq_start(stream.get())) {
+                llama_memory_seq_rm(llama_get_memory(lctx), 0, -1, -1);
+                n_past = 0;
+            }
+            if (!decode_embd_rows(mtmd_audio_stream_get_output_embd(stream.get()), n, err)) {
+                return false;
+            }
+        }
+    }
+
+    bool ensure_system_and_user_open(const TurnParams & params, bool voice_out, std::string & err) {
+        if (turn_open) return true;
+
+        std::string sys = build_system_prompt(params, caps, voice_out);
+        if (n_turns > 0 && sys != active_system_prompt) {
+            // System prompt or modality instruction changed: cleanly reset KV to keep template coherent
+            llama_memory_clear(llama_get_memory(lctx), true);
+            n_past = 0;
+            n_turns = 0;
+            need_assistant_footer = false;
+        }
+
+        std::string prefix;
+        if (n_turns == 0) {
+            active_system_prompt = sys;
+            active_system_voice_mode = voice_out;
+            prefix = "<|im_start|>system\n" + sys + "<|im_end|>\n<|im_start|>user\n";
+        } else {
+            if (need_assistant_footer) {
+                prefix += "<|im_end|>\n";
+                need_assistant_footer = false;
+            }
+            prefix += "<|im_start|>user\n";
+        }
+
+        auto toks = tokenize_str(vocab, prefix, true);
+        if (!decode_tokens(toks.data(), (int32_t) toks.size(), false, err)) {
+            return false;
+        }
+        turn_open = true;
+        return true;
+    }
+
+    void reset_internal() {
+        stream.reset();
+        gen.reset();
+        resampler.reset();
+        last_in_rate = 0;
+        if (lctx) {
+            llama_memory_clear(llama_get_memory(lctx), true);
+        }
+        n_past = 0;
+        n_turns = 0;
+        turn_open = false;
+        need_assistant_footer = false;
+        active_system_prompt.clear();
+        stats = {};
+        stats.n_ctx = cfg.n_ctx;
+        stats.rss_mb = (float) CpuTopology::get_rss_mb();
+    }
+
+    void generate_response(const TurnParams & params, bool use_voice_out, const EngineCallbacks & cb) {
+        const auto turn_start = Clock::now();
+        bool want_thinking = params.enable_think && caps.supports_thinking && !use_voice_out;
+        bool use_gen_audio = use_voice_out && gen.valid();
+        // Also use gen.valid() for text-only replies when an LFM3-Audio/Omni model is loaded,
+        // so suppress_audio_out/suppress_mixed logit biases are applied automatically!
+        bool use_pipeline_text = !use_voice_out && gen.valid();
+
+        // Build assistant opening header
+        std::string assistant_open = "<|im_start|>assistant\n";
+        if (!use_voice_out && caps.supports_thinking) {
+            assistant_open += want_thinking ? "<think>" : "<think></think>";
+        }
+
+        std::string err;
+        std::vector<llama_logit_bias> biases;
+        int32_t prefill_tokens = 0;
+        const auto prefill_start = Clock::now();
+
+        if (use_gen_audio || use_pipeline_text) {
+            llama_set_embeddings(lctx, true);
+            mtmd_helper::gen_audio::inp inp;
+            inp.set_prompt(assistant_open);
+            inp.data.seq_id   = 0;
+            inp.data.n_past   = n_past;
+            inp.data.seed     = (uint32_t) std::random_device{}();
+            inp.data.stream   = true;
+            inp.data.out_type = MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM;
+            // Always use MIXED (interleaved text + audio) for voice output to avoid llama.cpp #31436
+            inp.data.out_mode = use_gen_audio ? MTMD_HELPER_GEN_AUDIO_OUT_MIXED : MTMD_HELPER_GEN_AUDIO_OUT_TEXT;
+            inp.data.temp     = params.audio_temp; // < 0 uses model GGUF default!
+
+            if (gen.set_input(inp.get()) != 0) {
+                if (cb.on_done) cb.on_done(false, "Failed to initialize LFM3 audio generation pipeline");
+                return;
+            }
+            biases = gen.logit_bias();
+            int32_t rem = 1;
+            while (rem > 0 && !cancel_requested.load()) {
+                rem = gen.step_prompt(llama_n_batch(lctx));
+            }
+            if (rem < 0) {
+                if (cb.on_done) cb.on_done(cancel_requested.load(), cancel_requested.load() ? "" : "Prompt decode failed");
+                return;
+            }
+            if (cancel_requested.load()) {
+                n_past = llama_memory_seq_pos_max(llama_get_memory(lctx), 0) + 1;
+                need_assistant_footer = true;
+                turn_open = false;
+                n_turns++;
+                if (cb.on_done) cb.on_done(true, "");
+                return;
+            }
+            prefill_tokens = (int32_t) tokenize_str(vocab, assistant_open, true).size() + (use_gen_audio ? 1 : 0);
+            const float * h = llama_get_embeddings_ith(lctx, -1);
+            if (h) {
+                h_state.assign(h, h + llama_model_n_embd(model));
+            } else {
+                h_state.assign((size_t) llama_model_n_embd(model), 0.0f);
+            }
+        } else {
+            llama_set_embeddings(lctx, false);
+            auto toks = tokenize_str(vocab, assistant_open, true);
+            prefill_tokens = (int32_t) toks.size();
+            if (!decode_tokens(toks.data(), (int32_t) toks.size(), true, err)) {
+                if (cb.on_done) cb.on_done(cancel_requested.load(), err);
+                return;
+            }
+        }
+
+        double prefill_ms = std::max(0.1, ms_since(prefill_start));
+        stats.prefill_tok_s = (float) ((prefill_tokens * 1000.0) / prefill_ms);
+
+        std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> smpl(
+            create_sampler(vocab, params, biases), &llama_sampler_free);
+
+        ThinkStreamParser think_parser;
+        think_parser.reset(want_thinking);
+
+        const auto gen_start = Clock::now();
+        bool got_first_audio = false;
+        int32_t n_decoded = 0;
+        int32_t max_steps = params.max_tokens > 0 ? params.max_tokens : 512;
+        if (use_gen_audio) {
+            // Audio frames take 12 slots per 6 text tokens, so expand step budget automatically
+            max_steps = std::max(max_steps, 1200);
+        }
+
+        bool cancelled = false;
+        bool stop = false;
+        std::string text_accum;
+
+        llama_token sampled = LLAMA_TOKEN_NULL;
+        if (!(use_gen_audio || use_pipeline_text) || gen.next_is_text()) {
+            sampled = llama_sampler_sample(smpl.get(), lctx, -1);
+            llama_sampler_accept(smpl.get(), sampled);
+        }
+
+        while (n_decoded < max_steps) {
+            if (cancel_requested.load(std::memory_order_relaxed)) {
+                cancelled = true;
+                break;
+            }
+
+            if (use_gen_audio || use_pipeline_text) {
+                const float * h_next = nullptr;
+                if (gen.step_gen(sampled, h_state.data(), &h_next, &stop) != 0) {
+                    if (cancel_requested.load()) {
+                        cancelled = true;
+                        break;
+                    }
+                    err = "Audio/text step failed";
+                    break;
+                }
+                if (sampled != LLAMA_TOKEN_NULL && !stop) {
+                    std::string p = token_to_piece(vocab, sampled);
+                    if (!p.empty()) {
+                        think_parser.push(p, cb.on_text);
+                    }
+                }
+                if (h_next) {
+                    h_state.assign(h_next, h_next + llama_model_n_embd(model));
+                }
+            } else {
+                if (llama_vocab_is_eog(vocab, sampled)) {
+                    stop = true;
+                    break;
+                }
+                std::string p = token_to_piece(vocab, sampled);
+                if (!p.empty()) {
+                    think_parser.push(p, cb.on_text);
+                }
+                if (!decode_tokens(&sampled, 1, true, err)) {
+                    if (cancel_requested.load()) cancelled = true;
+                    break;
+                }
+            }
+
+            n_decoded++;
+
+            bool ctx_full = (use_gen_audio || use_pipeline_text)
+                ? (llama_memory_seq_pos_max(llama_get_memory(lctx), 0) + 2 >= cfg.n_ctx)
+                : (n_past + 1 >= cfg.n_ctx);
+
+            bool done = stop || cancelled || ctx_full || (n_decoded >= max_steps);
+            if (use_gen_audio || use_pipeline_text) {
+                if (done) {
+                    gen.flush();
+                }
+                int32_t out_rate = caps.audio_out_rate;
+                const char * data = nullptr;
+                size_t data_len = 0;
+                int64_t n_samples = 0;
+                if (gen.get_output(&out_rate, &data, &data_len, &n_samples) == 0 && data_len > 0 && n_samples > 0) {
+                    if (!got_first_audio) {
+                        got_first_audio = true;
+                        stats.ttfa_ms = (float) ms_since(turn_start);
+                    }
+                    if (cb.on_audio && !cancel_requested.load()) {
+                        cb.on_audio(reinterpret_cast<const float *>(data), (int32_t) n_samples, out_rate);
+                    }
+                }
+            }
+
+            if (done) break;
+
+            // Sample next token if the pipeline expects a text token
+            if (use_gen_audio || use_pipeline_text) {
+                if (gen.next_is_text()) {
+                    sampled = llama_sampler_sample(smpl.get(), lctx, -1);
+                    llama_sampler_accept(smpl.get(), sampled);
+                } else {
+                    sampled = LLAMA_TOKEN_NULL;
+                }
+            } else {
+                sampled = llama_sampler_sample(smpl.get(), lctx, -1);
+                llama_sampler_accept(smpl.get(), sampled);
+            }
+
+            // Emit live stats every 6 steps (minimal overhead)
+            if (cb.on_stats && (n_decoded % 6 == 0)) {
+                double elapsed_ms = std::max(1.0, ms_since(gen_start));
+                stats.decode_tok_s = (float) ((n_decoded * 1000.0) / elapsed_ms);
+                stats.n_decoded = n_decoded;
+                stats.n_past = (use_gen_audio || use_pipeline_text)
+                    ? llama_memory_seq_pos_max(llama_get_memory(lctx), 0) + 1
+                    : n_past;
+                stats.n_ctx = cfg.n_ctx;
+                stats.rss_mb = (float) CpuTopology::get_rss_mb();
+                cb.on_stats(stats);
+            }
+        }
+
+        think_parser.flush(cb.on_text);
+
+        if (use_gen_audio || use_pipeline_text) {
+            n_past = llama_memory_seq_pos_max(llama_get_memory(lctx), 0) + 1;
+        }
+        need_assistant_footer = true;
+        turn_open = false;
+        n_turns++;
+
+        double total_gen_ms = std::max(1.0, ms_since(gen_start));
+        stats.decode_tok_s = (float) ((n_decoded * 1000.0) / total_gen_ms);
+        stats.n_decoded = n_decoded;
+        stats.n_past = n_past;
+        stats.n_ctx = cfg.n_ctx;
+        stats.rss_mb = (float) CpuTopology::get_rss_mb();
+        if (cb.on_stats) cb.on_stats(stats);
+        if (cb.on_done)  cb.on_done(cancelled, err);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Public Lfm3Engine methods
+// ---------------------------------------------------------------------------
+
+Lfm3Engine::Lfm3Engine() : impl_(new Impl()) {
+    impl_->topo = CpuTopology::detect();
+    llama_log_set(ggml_android_log, nullptr);
+    mtmd_helper_log_set(ggml_android_log, nullptr);
+    llama_backend_init();
+}
+
+Lfm3Engine::~Lfm3Engine() {
+    unload();
+    delete impl_;
+}
+
+bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::function<void(float)> & progress_cb) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    unload();
+
+    if (cfg.model_path.empty()) {
+        err = "Model path is empty";
+        return false;
+    }
+
+    impl_->cfg = cfg;
+    impl_->cancel_requested.store(false);
+
+    ALOGI("Loading LFM3 model: %s (mmproj: %s) ctx=%d kv=%d t=%d/%d cpu=[%s]",
+          cfg.model_path.c_str(), cfg.mmproj_path.c_str(),
+          cfg.n_ctx, (int) cfg.kv_type, cfg.n_threads, cfg.n_threads_batch,
+          impl_->topo.summary.c_str());
+
+    // 1. Load backbone model with mmap + extra_bufts (enables KleidiAI Q4_0 repacking!)
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers    = 0;
+    mparams.load_mode       = cfg.use_mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
+    mparams.use_extra_bufts = true;
+    mparams.check_tensors   = false;
+
+    LoadProgressState prog_model{ progress_cb, 0.0f, cfg.mmproj_path.empty() ? 0.90f : 0.65f };
+    mparams.progress_callback = llama_progress_trampoline;
+    mparams.progress_callback_user_data = &prog_model;
+
+    impl_->model = llama_model_load_from_file(cfg.model_path.c_str(), mparams);
+    if (!impl_->model) {
+        err = "Failed to load backbone GGUF. Verify it is an LFM3 model and llama.cpp compatible.";
+        return false;
+    }
+    impl_->vocab = llama_model_get_vocab(impl_->model);
+
+    // 2. Create inference context with quantized KV cache + Flash Attention
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx           = (uint32_t) std::max(512, cfg.n_ctx);
+    cparams.n_batch         = (uint32_t) std::max(64, cfg.n_batch);
+    cparams.n_ubatch        = (uint32_t) std::max(64, std::min(cfg.n_ubatch, cfg.n_batch));
+    cparams.n_seq_max       = 1;
+    cparams.n_threads       = std::max(1, cfg.n_threads);
+    cparams.n_threads_batch = std::max(1, cfg.n_threads_batch);
+    cparams.flash_attn_type = cfg.flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_AUTO;
+    cparams.type_k          = map_kv_type(cfg.kv_type);
+    cparams.type_v          = map_kv_type(cfg.kv_type);
+    cparams.embeddings      = true;
+    cparams.offload_kqv     = false;
+    cparams.no_perf         = true;
+    cparams.abort_callback  = abort_trampoline;
+    cparams.abort_callback_data = &impl_->cancel_requested;
+
+    impl_->lctx = llama_init_from_model(impl_->model, cparams);
+    if (!impl_->lctx) {
+        err = "Failed to create llama_context (try smaller context or Q4_0 KV cache).";
+        llama_model_free(impl_->model);
+        impl_->model = nullptr;
+        return false;
+    }
+
+    // 3. Attach pinned big-core threadpools tuned for Redmi Turbo 4 Pro (SM8735)
+    auto p_dec = impl_->topo.make_pool_params(cfg.n_threads, cfg.poll_level, cfg.pin_cores);
+    auto p_bat = impl_->topo.make_pool_params(cfg.n_threads_batch, cfg.poll_level, cfg.pin_cores);
+    impl_->pool_decode = ggml_threadpool_new(&p_dec);
+    impl_->pool_batch  = ggml_threadpool_new(&p_bat);
+    if (impl_->pool_decode && impl_->pool_batch) {
+        llama_attach_threadpool(impl_->lctx, impl_->pool_decode, impl_->pool_batch);
+    }
+
+    // 4. Load multimodal projector + LiquidCodec decoder (mmproj-*.gguf)
+    if (!cfg.mmproj_path.empty()) {
+        mtmd_context_params mtp = mtmd_context_params_default();
+        mtp.use_gpu          = false;
+        mtp.n_threads        = std::max(1, cfg.n_threads_batch);
+        mtp.print_timings    = false;
+        mtp.warmup           = false;
+        mtp.flash_attn_type  = cparams.flash_attn_type;
+        LoadProgressState prog_mm{ progress_cb, 0.65f, 0.30f };
+        mtp.progress_callback = llama_progress_trampoline;
+        mtp.progress_callback_user_data = &prog_mm;
+
+        impl_->mctx = mtmd_init_from_file(cfg.mmproj_path.c_str(), impl_->model, mtp);
+        if (!impl_->mctx) {
+            ALOGW("mmproj failed to load; continuing in text-only mode");
+            err = "Warning: mmproj failed to load (" + cfg.mmproj_path + "). Check matching quant/model.";
+        } else {
+            auto ginfo = mtmd_gen_audio_get_info(impl_->mctx);
+            if (ginfo.type != MTMD_GEN_AUDIO_TYPE_NONE) {
+                impl_->gen.init(impl_->lctx, impl_->mctx);
+            }
+        }
+    }
+
+    // 5. Inspect capabilities
+    ModelCapabilities caps;
+    caps.loaded = true;
+    caps.n_ctx = (int32_t) llama_n_ctx(impl_->lctx);
+    caps.n_ctx_train = llama_model_n_ctx_train(impl_->model);
+
+    char desc_buf[256] = {};
+    llama_model_desc(impl_->model, desc_buf, sizeof(desc_buf));
+    caps.model_desc = desc_buf;
+    caps.cpu_info   = impl_->topo.summary;
+    caps.simd_info  = CpuTopology::cpu_features_summary();
+
+    std::string lower_path = to_lower(cfg.model_path);
+    caps.is_omni = (lower_path.find("omni") != std::string::npos);
+
+    const char * tmpl = llama_model_chat_template(impl_->model, nullptr);
+    std::string tmpl_str = tmpl ? tmpl : "";
+    bool has_think_tmpl = (tmpl_str.find("enable_thinking") != std::string::npos ||
+                           tmpl_str.find("<think>") != std::string::npos);
+    caps.supports_thinking = has_think_tmpl && !caps.is_omni;
+
+    if (impl_->mctx) {
+        caps.has_audio_in  = mtmd_support_audio(impl_->mctx);
+        caps.has_vision    = mtmd_support_vision(impl_->mctx);
+        caps.audio_in_rate = std::max(8000, mtmd_get_audio_sample_rate(impl_->mctx));
+        auto ginfo = mtmd_gen_audio_get_info(impl_->mctx);
+        caps.has_audio_out = (ginfo.type != MTMD_GEN_AUDIO_TYPE_NONE) && impl_->gen.valid();
+        if (caps.has_audio_out) {
+            caps.audio_out_rate = ginfo.sample_rate > 0 ? ginfo.sample_rate : 24000;
+        }
+    }
+    impl_->caps = caps;
+    impl_->reset_internal();
+    impl_->loaded.store(true);
+
+    if (progress_cb) progress_cb(1.0f);
+    ALOGI("Loaded OK: desc=%s audio_in=%d(%dHz) audio_out=%d(%dHz) think=%d omni=%d rss=%.1fMB simd=[%s]",
+          caps.model_desc.c_str(), caps.has_audio_in, caps.audio_in_rate,
+          caps.has_audio_out, caps.audio_out_rate, caps.supports_thinking,
+          caps.is_omni, CpuTopology::get_rss_mb(), caps.simd_info.c_str());
+    return true;
+}
+
+void Lfm3Engine::unload() {
+    impl_->loaded.store(false);
+    impl_->cancel_requested.store(true);
+    impl_->stream.reset();
+    impl_->gen.ctx.reset();
+    impl_->resampler.reset();
+    if (impl_->mctx) {
+        mtmd_free(impl_->mctx);
+        impl_->mctx = nullptr;
+    }
+    if (impl_->lctx) {
+        llama_detach_threadpool(impl_->lctx);
+        llama_free(impl_->lctx);
+        impl_->lctx = nullptr;
+    }
+    if (impl_->pool_decode) {
+        ggml_threadpool_free(impl_->pool_decode);
+        impl_->pool_decode = nullptr;
+    }
+    if (impl_->pool_batch) {
+        ggml_threadpool_free(impl_->pool_batch);
+        impl_->pool_batch = nullptr;
+    }
+    if (impl_->model) {
+        llama_model_free(impl_->model);
+        impl_->model = nullptr;
+    }
+    impl_->vocab = nullptr;
+    impl_->caps = {};
+    impl_->n_past = 0;
+    impl_->n_turns = 0;
+    impl_->turn_open = false;
+    impl_->need_assistant_footer = false;
+    impl_->cancel_requested.store(false);
+}
+
+bool Lfm3Engine::is_loaded() const {
+    return impl_->loaded.load();
+}
+
+ModelCapabilities Lfm3Engine::get_capabilities() const {
+    return impl_->caps;
+}
+
+TurnStats Lfm3Engine::get_live_stats() const {
+    TurnStats s = impl_->stats;
+    s.rss_mb = (float) CpuTopology::get_rss_mb();
+    return s;
+}
+
+void Lfm3Engine::reset_conversation() {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->reset_internal();
+}
+
+void Lfm3Engine::request_cancel() {
+    impl_->cancel_requested.store(true, std::memory_order_relaxed);
+}
+
+bool Lfm3Engine::begin_voice_turn(const TurnParams & params, std::string & err) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (!impl_->loaded.load() || !impl_->mctx || !impl_->caps.has_audio_in) {
+        err = "Load an LFM3-Audio-2B or LFM3-Omni-2B model with matching mmproj for voice chat.";
+        return false;
+    }
+    impl_->cancel_requested.store(false);
+    impl_->resume_pools();
+
+    bool voice_out = (params.out_mode != OutputMode::TEXT) && impl_->caps.has_audio_out;
+    if (!impl_->ensure_system_and_user_open(params, voice_out, err)) {
+        impl_->pause_pools();
+        return false;
+    }
+    if (!impl_->stream) {
+        auto sp = mtmd_audio_stream_params_default();
+        sp.step_ms = 320; // 320ms streaming chunks prefill while user speaks!
+        impl_->stream.reset(mtmd_audio_stream_init(impl_->mctx, sp));
+        if (!impl_->stream) {
+            err = "Failed to initialize mtmd_audio_stream";
+            impl_->pause_pools();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Lfm3Engine::push_voice_pcm(const float * pcm, int32_t n_samples, int32_t sample_rate, std::string & err) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (!impl_->loaded.load() || !impl_->stream || !pcm || n_samples <= 0) {
+        return true;
+    }
+
+    const float * feed_ptr = pcm;
+    size_t feed_len = (size_t) n_samples;
+    if (sample_rate != impl_->caps.audio_in_rate) {
+        if (!impl_->resampler || impl_->last_in_rate != sample_rate) {
+            impl_->resampler.reset(mtmd_helper_resampler_init(sample_rate, impl_->caps.audio_in_rate));
+            impl_->last_in_rate = sample_rate;
+        }
+        if (impl_->resampler) {
+            const float * resamp = nullptr;
+            int64_t n_out = mtmd_helper_resampler_process(impl_->resampler.get(), pcm, (size_t) n_samples, &resamp);
+            if (n_out <= 0 || !resamp) return true;
+            feed_ptr = resamp;
+            feed_len = (size_t) n_out;
+        }
+    }
+
+    mtmd_audio_stream_push(impl_->stream.get(), feed_ptr, feed_len);
+    return impl_->drain_audio_stream(err);
+}
+
+void Lfm3Engine::abort_voice_input() {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->stream.reset();
+    impl_->pause_pools();
+}
+
+void Lfm3Engine::commit_voice_turn(const TurnParams & params, const EngineCallbacks & cb) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (!impl_->loaded.load()) {
+        if (cb.on_done) cb.on_done(false, "Model not loaded");
+        return;
+    }
+    impl_->cancel_requested.store(false);
+    impl_->resume_pools();
+
+    std::string err;
+    if (impl_->stream) {
+        mtmd_audio_stream_flush(impl_->stream.get(), true);
+        if (!impl_->drain_audio_stream(err)) {
+            impl_->stream.reset();
+            impl_->pause_pools();
+            if (cb.on_done) cb.on_done(false, err);
+            return;
+        }
+        impl_->stream.reset();
+    }
+
+    auto user_end = tokenize_str(impl_->vocab, "<|im_end|>\n", true);
+    if (!impl_->decode_tokens(user_end.data(), (int32_t) user_end.size(), false, err)) {
+        impl_->pause_pools();
+        if (cb.on_done) cb.on_done(false, err);
+        return;
+    }
+
+    bool use_voice_out = (params.out_mode != OutputMode::TEXT) && impl_->caps.has_audio_out;
+    impl_->generate_response(params, use_voice_out, cb);
+    impl_->pause_pools();
+}
+
+void Lfm3Engine::run_text_turn(const std::string & user_text, const TurnParams & params, const EngineCallbacks & cb) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (!impl_->loaded.load()) {
+        if (cb.on_done) cb.on_done(false, "Model not loaded");
+        return;
+    }
+    impl_->cancel_requested.store(false);
+    impl_->resume_pools();
+
+    std::string err;
+    bool use_voice_out = (params.out_mode != OutputMode::TEXT) && impl_->caps.has_audio_out;
+    if (!impl_->ensure_system_and_user_open(params, use_voice_out, err)) {
+        impl_->pause_pools();
+        if (cb.on_done) cb.on_done(false, err);
+        return;
+    }
+
+    std::string user_body = user_text + "<|im_end|>\n";
+    auto toks = tokenize_str(impl_->vocab, user_body, true);
+    if (!impl_->decode_tokens(toks.data(), (int32_t) toks.size(), false, err)) {
+        impl_->pause_pools();
+        if (cb.on_done) cb.on_done(false, err);
+        return;
+    }
+
+    impl_->generate_response(params, use_voice_out, cb);
+    impl_->pause_pools();
+}
+
+} // namespace lfm3

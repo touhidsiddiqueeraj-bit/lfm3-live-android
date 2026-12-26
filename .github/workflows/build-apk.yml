@@ -1,0 +1,162 @@
+name: Build & Release Android APK
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+  workflow_dispatch:
+    inputs:
+      llama_cpp_ref:
+        description: "llama.cpp commit SHA, tag, or branch"
+        required: false
+        default: "358311e5fea241d3d7ab045218a7d758f88ca475"
+      publish_release:
+        description: "Publish a GitHub Release with this APK"
+        type: boolean
+        required: false
+        default: false
+      release_tag:
+        description: "Tag name when publishing a manual release (e.g. v1.0.1)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LLAMA_CPP_PINNED_REF: "358311e5fea241d3d7ab045218a7d758f88ca475"
+  ANDROID_COMPILE_SDK: "35"
+  ANDROID_BUILD_TOOLS: "35.0.0"
+  ANDROID_NDK_VERSION: "27.3.13750724"
+  ANDROID_CMAKE_VERSION: "3.31.6"
+  GRADLE_VERSION: "8.8"
+  OUTPUT_APK_NAME: "LFM3-Live-RedmiTurbo4Pro-arm64.apk"
+
+jobs:
+  build-apk:
+    name: Build arm64-v8a Release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle 8.8
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Set up ccache for native C++ builds
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: arm64-ndk27-llama-kleidiai
+          max-size: 1G
+
+      - name: Install Android SDK, NDK 27.3, and CMake 3.31.6
+        uses: android-actions/setup-android@v3
+        with:
+          packages: >
+            platform-tools
+            platforms;android-${{ env.ANDROID_COMPILE_SDK }}
+            build-tools;${{ env.ANDROID_BUILD_TOOLS }}
+            ndk;${{ env.ANDROID_NDK_VERSION }}
+            cmake;${{ env.ANDROID_CMAKE_VERSION }}
+
+      - name: Fetch llama.cpp at pinned ref
+        shell: bash
+        run: |
+          REF="${{ inputs.llama_cpp_ref || env.LLAMA_CPP_PINNED_REF }}"
+          echo "Fetching ggml-org/llama.cpp at ref: ${REF}"
+          mkdir -p third_party/llama.cpp
+          cd third_party/llama.cpp
+          git init
+          git remote add origin https://github.com/ggml-org/llama.cpp.git
+          git fetch --depth 1 origin "${REF}"
+          git checkout --detach FETCH_HEAD
+          echo "Resolved llama.cpp commit: $(git rev-parse HEAD)"
+
+      - name: Build arm64-v8a Release APK
+        shell: bash
+        run: |
+          export ANDROID_HOME="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          export ANDROID_NDK_HOME="${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}"
+          gradle assembleRelease --no-daemon --stacktrace
+          cp app/build/outputs/apk/release/app-release.apk "${OUTPUT_APK_NAME}"
+          sha256sum "${OUTPUT_APK_NAME}" > SHA256SUMS.txt
+          ls -lh "${OUTPUT_APK_NAME}"
+          cat SHA256SUMS.txt
+
+      - name: Verify APK signature, 16KB alignment, and JNI symbols
+        shell: bash
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          echo "=== APK Signature Check ==="
+          "${SDK}/build-tools/${ANDROID_BUILD_TOOLS}/apksigner" verify --verbose "${OUTPUT_APK_NAME}"
+
+          echo "=== 16 KB Page Alignment Check ==="
+          "${SDK}/build-tools/${ANDROID_BUILD_TOOLS}/zipalign" -c -P 16 4 "${OUTPUT_APK_NAME}"
+          echo "zipalign 16KB OK"
+
+          echo "=== APK Contents Summary ==="
+          unzip -l "${OUTPUT_APK_NAME}" | grep -E "classes\.dex|liblfm3_voice\.so|libc\+\+_shared\.so"
+
+          echo "=== ELF Alignment & Dynamic Dependencies ==="
+          SO=$(find app/build/intermediates/stripped_native_libs -name "liblfm3_voice.so" | head -n 1)
+          READELF="${SDK}/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          NM="${SDK}/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          "${READELF}" -d "${SO}" | grep -E "NEEDED|SONAME"
+          "${READELF}" -l "${SO}" | grep -A 1 "LOAD"
+
+          echo "=== Exported JNI Symbols ==="
+          "${NM}" -D --defined-only "${SO}" | grep "Java_com_lfm3_live"
+
+          echo "=== Job Summary ===" >> "${GITHUB_STEP_SUMMARY}"
+          {
+            echo "## Build Summary"
+            echo "- **APK:** \`${OUTPUT_APK_NAME}\` ($(du -h "${OUTPUT_APK_NAME}" | cut -f1))"
+            echo "- **llama.cpp ref:** \`$(git -C third_party/llama.cpp rev-parse --short HEAD)\`"
+            echo "- **SHA-256:** \`$(awk '{print $1}' SHA256SUMS.txt)\`"
+            echo "- **Checks:** Signature v2 verified, 16 KB page-aligned, JNI exports present"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LFM3-Live-RedmiTurbo4Pro-arm64
+          path: |
+            ${{ env.OUTPUT_APK_NAME }}
+            SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish GitHub Release (on v* tag or manual dispatch)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true && inputs.release_tag != '')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          name: LFM3 Live ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          generate_release_notes: true
+          files: |
+            ${{ env.OUTPUT_APK_NAME }}
+            SHA256SUMS.txt
