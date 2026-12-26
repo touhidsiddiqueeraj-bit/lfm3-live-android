@@ -20,36 +20,28 @@ Tuned specifically for the **Redmi Turbo 4 Pro** (**Snapdragon 8s Gen 4 / SM8735
 
 ---
 
-## Quick Start Guide (Step-by-Step)
+## Quick Start (One Tap — No Manual Setup!)
 
-### Step 1: Download an LFM3 Model from Hugging Face
-You do **not** need a PC. Download the files straight to your phone's **`Download`** folder (or `/sdcard/Models/`).
+1. **Install** **`LFM3-Live-RedmiTurbo4Pro-arm64.apk`** from the [Releases page](https://github.com/touhidsiddiqueeraj-bit/lfm3-live-android/releases/latest).
+2. **Open LFM3 Live** → you'll see a single card: **"Download model?"** (`LFM3-Audio-2B • 1.23 GB • Offline voice AI`).
+3. **Tap `Download`** → it downloads automatically from Hugging Face into app-private storage (no file manager, no All-Files permission, resumable if Wi-Fi drops!), loads itself into RAM, and asks for mic access once.
+4. **Tap the glowing orb and start talking.** That's it!
 
-For **real-time voice-to-voice chat**, you need **two files**: a **backbone** `.gguf` and its matching **`mmproj`** `.gguf` (which holds the audio encoder and LiquidCodec speech generator).
+> **Live mode** turns **thinking OFF** automatically for the lowest latency. Speak while the AI is talking (or tap the orb) to **interrupt / barge in** instantly.
+>
+> **Mode switcher:** **Live** (real-time voice+captions, thinking OFF) · **Text** (fast typed chat, thinking OFF) · **Think** (typed `<think>` reasoning trace on `LFM3-Audio-2B` / `LFM3-1.7B`; automatically disabled on non-reasoning `LFM3-Omni-2B`).
+
+### Optional: Other Models (One-Tap in Settings or Manual Download)
+Inside **Settings → One-Tap Download**, you can also switch to any of these verified Hugging Face bundles (or place `.gguf` files manually in `/sdcard/Download/` or `/sdcard/Models/`):
 
 | Best For | Hugging Face Repo | Backbone File | Matching `mmproj` File | Total Size |
 |---|---|---|---|---|
-| **Fastest Voice Chat** *(Recommended)* | [`LiquidAI/LFM3-Audio-2B-GGUF`](https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF) | `LFM3-Audio-2B-Q4_0.gguf` | `mmproj-LFM3-Audio-2B-Q4_0.gguf` | ~1.25 GB |
-| **Balanced / Crispest Voice** | [`LiquidAI/LFM3-Audio-2B-GGUF`](https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF) | `LFM3-Audio-2B-Q4_K_M.gguf` | `mmproj-LFM3-Audio-2B-Q8_0.gguf` | ~1.3–1.6 GB |
+| **Fastest Voice Chat** *(Default)* | [`LiquidAI/LFM3-Audio-2B-GGUF`](https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF) | `LFM3-Audio-2B-Q4_0.gguf` | `mmproj-LFM3-Audio-2B-Q4_0.gguf` | ~1.23 GB |
+| **Balanced / Crispest Voice** | [`LiquidAI/LFM3-Audio-2B-GGUF`](https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF) | `LFM3-Audio-2B-Q4_K_M.gguf` | `mmproj-LFM3-Audio-2B-Q8_0.gguf` | ~1.40 GB |
 | **Voice + Vision (Non-Thinking)** | [`LiquidAI/LFM3-Omni-2B-GGUF`](https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF) | `LFM3-Omni-2B-Q4_0.gguf` | `mmproj-LFM3-Omni-2B-Q4_0.gguf` | ~1.32 GB |
 | **Text-Only + Deep Reasoning** | [`LiquidAI/LFM3-1.7B-GGUF`](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) | `LFM3-1.7B-QAD-Q4_0.gguf` | *(none needed)* | ~1.05 GB |
 
-> **Why `Q4_0`?** It matches ARM KleidiAI's fastest integer dot-product/i8mm repacked kernels on Snapdragon CPUs and uses ~1.25 GB of storage + RAM. Pick `Q4_K_M` + `mmproj-Q8_0` if you want slightly higher voice fidelity and have plenty of RAM (12/16 GB on Redmi Turbo 4 Pro handles it effortlessly).
-
-### Step 2: Load the Model in LFM3 Live
-1. Open **LFM3 Live**.
-2. Tap **Select LFM3 Model** at the top.
-3. Tap **Grant All-Files Access** — this lets the app memory-map (`mmap`) the model directly from `/sdcard/Download` with **zero file copying**.
-   *(Alternatively, tap **Import GGUF** to pick a file using Android's standard file picker.)*
-4. Tap your downloaded LFM3 backbone `.gguf` — the app **automatically pairs** its matching `mmproj-*.gguf`.
-5. Tap **Apply & Load**.
-
-### Step 3: Start Talking
-- **Live mode (default):** Tap the glowing orb (or mic button) and speak normally.
-  - **Thinking is automatically OFF** in Live mode for the lowest latency.
-  - Speak while the AI is talking (or tap the orb) to **interrupt / barge in** instantly.
-- **Text mode:** Direct fast typed answers (thinking OFF).
-- **Think mode:** Typed answers with `<think>` step-by-step reasoning in a collapsible trace *(supported on `LFM3-Audio-2B` & `LFM3-1.7B`; automatically disabled on non-reasoning `LFM3-Omni-2B`)*.
+> **Why `Q4_0`?** It matches ARM KleidiAI's fastest integer dot-product/i8mm repacked kernels on Snapdragon CPUs and uses ~1.23 GB of storage + RAM. Pick `Q4_K_M` + `mmproj-Q8_0` if you want slightly higher voice fidelity (12/16 GB on Redmi Turbo 4 Pro handles it effortlessly).
 
 ---
 

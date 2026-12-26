@@ -68,9 +68,19 @@ class MainActivity : Activity() {
     private lateinit var btnMic: ImageButton
     private lateinit var btnKeyboard: ImageButton
 
+    private lateinit var setupCard: LinearLayout
+    private lateinit var tvSetupTitle: TextView
+    private lateinit var tvSetupSub: TextView
+    private lateinit var btnOneTapDownload: TextView
+    private lateinit var downloadProgress: ProgressBar
+    private lateinit var tvDownloadStats: TextView
+    private lateinit var btnSetupCancel: TextView
+    private lateinit var btnSetupAdvanced: TextView
+
     private lateinit var sheetOverlay: FrameLayout
     private lateinit var tvHwInfo: TextView
     private lateinit var btnStoragePerm: TextView
+    private lateinit var quickDownloadContainer: LinearLayout
     private lateinit var modelListContainer: LinearLayout
     private lateinit var tuningContainer: LinearLayout
 
@@ -79,6 +89,10 @@ class MainActivity : Activity() {
     private val isGenerating = AtomicBoolean(false)
     private val voiceTurnOpen = AtomicBoolean(false)
     private val isLoading = AtomicBoolean(false)
+    private val isDownloading = AtomicBoolean(false)
+    private val downloadCancel = AtomicBoolean(false)
+    private var downloadThread: Thread? = null
+    private var activeDownloadBundle: ModelBundle = ModelDownloader.FAST_VOICE
 
     private val replyBuf = StringBuilder()
     private val thinkBuf = StringBuilder()
@@ -91,6 +105,7 @@ class MainActivity : Activity() {
 
     private val REQ_AUDIO = 101
     private val REQ_PICK_GGUF = 102
+    private val REQ_AUDIO_SOFT = 103
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -113,13 +128,35 @@ class MainActivity : Activity() {
         updateBadges()
         refreshTelemetry(0f, 0f, engine.getRssMb(), 0, cfg.nCtx)
         buildTuningControls()
+        refreshQuickDownloads()
         refreshModelList()
 
-        // Auto-load last selected model if it still exists on disk
-        if (cfg.modelPath.isNotEmpty() && File(cfg.modelPath).exists()) {
-            loadModelAsync()
-        } else {
-            tvStateLabel.text = "TAP TO SELECT MODEL"
+        // Zero-setup startup: auto-load saved or discovered model, otherwise show single Download button!
+        when {
+            cfg.modelPath.isNotEmpty() && File(cfg.modelPath).exists() -> {
+                hideSetupCard()
+                loadModelAsync()
+            }
+            ModelDownloader.isInstalled(this, ModelDownloader.FAST_VOICE) -> {
+                val dir = ModelDownloader.modelsDir(this)
+                cfg.modelPath = File(dir, ModelDownloader.FAST_VOICE.backbone.fileName).absolutePath
+                cfg.mmprojPath = ModelDownloader.FAST_VOICE.mmproj?.let { File(dir, it.fileName).absolutePath } ?: ""
+                cfg.save(this)
+                hideSetupCard()
+                loadModelAsync()
+            }
+            else -> {
+                val discovered = ModelDiscovery.scan(this).firstOrNull()
+                if (discovered != null && discovered.hasVoicePack) {
+                    cfg.modelPath = discovered.backbone.absolutePath
+                    cfg.mmprojPath = discovered.mmproj?.absolutePath ?: ""
+                    cfg.save(this)
+                    hideSetupCard()
+                    loadModelAsync()
+                } else {
+                    showSetupPrompt(ModelDownloader.FAST_VOICE)
+                }
+            }
         }
     }
 
@@ -132,6 +169,14 @@ class MainActivity : Activity() {
         tvTelemetry = findViewById(R.id.tvTelemetry)
         liveOrb = findViewById(R.id.liveOrb)
         tvStateLabel = findViewById(R.id.tvStateLabel)
+        setupCard = findViewById(R.id.setupCard)
+        tvSetupTitle = findViewById(R.id.tvSetupTitle)
+        tvSetupSub = findViewById(R.id.tvSetupSub)
+        btnOneTapDownload = findViewById(R.id.btnOneTapDownload)
+        downloadProgress = findViewById(R.id.downloadProgress)
+        tvDownloadStats = findViewById(R.id.tvDownloadStats)
+        btnSetupCancel = findViewById(R.id.btnSetupCancel)
+        btnSetupAdvanced = findViewById(R.id.btnSetupAdvanced)
         loadProgress = findViewById(R.id.loadProgress)
         captionCard = findViewById(R.id.captionCard)
         tvThinkToggle = findViewById(R.id.tvThinkToggle)
@@ -150,6 +195,7 @@ class MainActivity : Activity() {
         sheetOverlay = findViewById(R.id.sheetOverlay)
         tvHwInfo = findViewById(R.id.tvHwInfo)
         btnStoragePerm = findViewById(R.id.btnStoragePerm)
+        quickDownloadContainer = findViewById(R.id.quickDownloadContainer)
         modelListContainer = findViewById(R.id.modelListContainer)
         tuningContainer = findViewById(R.id.tuningContainer)
     }
@@ -184,6 +230,18 @@ class MainActivity : Activity() {
 
         liveOrb.setOnClickListener { handlePrimaryOrbAction() }
         btnMic.setOnClickListener { handlePrimaryOrbAction() }
+
+        btnOneTapDownload.setOnClickListener {
+            if (!isDownloading.get()) {
+                startBundleDownload(activeDownloadBundle)
+            }
+        }
+        btnSetupCancel.setOnClickListener {
+            downloadCancel.set(true)
+        }
+        btnSetupAdvanced.setOnClickListener {
+            openSheet()
+        }
 
         modeLive.setOnClickListener { selectMode(AppMode.LIVE_VOICE) }
         modeText.setOnClickListener { selectMode(AppMode.FAST_TEXT) }
@@ -300,9 +358,13 @@ class MainActivity : Activity() {
     }
 
     private fun handlePrimaryOrbAction() {
-        if (isLoading.get()) return
+        if (isLoading.get() || isDownloading.get()) return
         if (!caps.loaded) {
-            openSheet()
+            if (setupCard.visibility == View.VISIBLE) {
+                startBundleDownload(activeDownloadBundle)
+            } else {
+                openSheet()
+            }
             return
         }
         // Barge-in / stop while speaking or generating
@@ -595,16 +657,16 @@ class MainActivity : Activity() {
 
     private fun loadModelAsync() {
         if (cfg.modelPath.isEmpty()) {
-            openSheet()
+            showSetupPrompt(ModelDownloader.FAST_VOICE)
             return
         }
         if (!File(cfg.modelPath).exists()) {
-            toast("Model file not found")
-            openSheet()
+            showSetupPrompt(ModelDownloader.FAST_VOICE)
             return
         }
         if (isLoading.getAndSet(true)) return
         stopLiveSession()
+        hideSetupCard()
         loadProgress.visibility = View.VISIBLE
         loadProgress.progress = 2
         setVisualState(GlassBackgroundView.VisualState.THINKING, "LOADING MODEL")
@@ -638,6 +700,9 @@ class MainActivity : Activity() {
                         GlassBackgroundView.VisualState.IDLE,
                         if (caps.hasAudioIn && caps.hasAudioOut) "TAP TO SPEAK" else "TEXT READY"
                     )
+                    if (caps.hasAudioIn && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_AUDIO_SOFT)
+                    }
                 }
             }
         }
@@ -685,8 +750,164 @@ class MainActivity : Activity() {
         captionCard.visibility = View.GONE
     }
 
+    private fun showSetupPrompt(bundle: ModelBundle) {
+        activeDownloadBundle = bundle
+        setupCard.visibility = View.VISIBLE
+        tvSetupTitle.text = "Download model?"
+        tvSetupSub.text = "${bundle.title} • ${bundle.sizeLabel} • Offline voice AI"
+        btnOneTapDownload.visibility = View.VISIBLE
+        btnOneTapDownload.text = "Download"
+        downloadProgress.visibility = View.GONE
+        tvDownloadStats.visibility = View.GONE
+        btnSetupCancel.visibility = View.GONE
+        btnSetupAdvanced.visibility = View.VISIBLE
+        setVisualState(GlassBackgroundView.VisualState.IDLE, "READY TO SETUP")
+    }
+
+    private fun hideSetupCard() {
+        setupCard.visibility = View.GONE
+    }
+
+    private fun startBundleDownload(bundle: ModelBundle) {
+        if (isDownloading.getAndSet(true)) return
+        activeDownloadBundle = bundle
+        downloadCancel.set(false)
+        stopLiveSession()
+        closeSheet()
+
+        setupCard.visibility = View.VISIBLE
+        tvSetupTitle.text = "Downloading ${bundle.title}"
+        tvSetupSub.text = bundle.subtitle
+        btnOneTapDownload.visibility = View.GONE
+        btnSetupAdvanced.visibility = View.GONE
+        downloadProgress.visibility = View.VISIBLE
+        downloadProgress.progress = 0
+        tvDownloadStats.visibility = View.VISIBLE
+        tvDownloadStats.text = "Connecting to Hugging Face…"
+        btnSetupCancel.visibility = View.VISIBLE
+        setVisualState(GlassBackgroundView.VisualState.THINKING, "DOWNLOADING")
+
+        downloadThread = Thread({
+            ModelDownloader.download(this, bundle, downloadCancel, object : ModelDownloader.Listener {
+                override fun onProgress(
+                    downloadedBytes: Long,
+                    totalBytes: Long,
+                    speedBytesPerSec: Long,
+                    fileLabel: String
+                ) {
+                    val permille = if (totalBytes > 0) ((downloadedBytes * 1000L) / totalBytes).toInt().coerceIn(0, 1000) else 0
+                    val doneMb = downloadedBytes / 1_000_000.0
+                    val totMb = totalBytes / 1_000_000.0
+                    val speedMb = speedBytesPerSec / 1_000_000.0
+                    val eta = if (speedBytesPerSec > 10_000) {
+                        val sec = ((totalBytes - downloadedBytes).coerceAtLeast(0L) / speedBytesPerSec)
+                        if (sec >= 60) "${sec / 60}m ${sec % 60}s left" else "${sec}s left"
+                    } else ""
+                    val line = if (speedMb > 0.05) {
+                        String.format("%s • %.0f / %.0f MB • %.1f MB/s %s", fileLabel, doneMb, totMb, speedMb, eta)
+                    } else {
+                        String.format("%s • %.0f / %.0f MB", fileLabel, doneMb, totMb)
+                    }
+                    ui.post {
+                        downloadProgress.progress = permille
+                        tvDownloadStats.text = line
+                    }
+                }
+
+                override fun onSuccess(backbonePath: String, mmprojPath: String) {
+                    isDownloading.set(false)
+                    cfg.modelPath = backbonePath
+                    cfg.mmprojPath = mmprojPath
+                    cfg.save(this@MainActivity)
+                    ui.post {
+                        hideSetupCard()
+                        refreshQuickDownloads()
+                        refreshModelList()
+                        toast("Ready! Loading ${bundle.title}…")
+                        loadModelAsync()
+                    }
+                }
+
+                override fun onError(message: String, cancelled: Boolean) {
+                    isDownloading.set(false)
+                    ui.post {
+                        downloadProgress.visibility = View.GONE
+                        btnSetupCancel.visibility = View.GONE
+                        btnOneTapDownload.visibility = View.VISIBLE
+                        btnOneTapDownload.text = if (cancelled) "Resume Download" else "Retry Download"
+                        btnSetupAdvanced.visibility = View.VISIBLE
+                        tvSetupTitle.text = if (cancelled) "Download paused" else "Download interrupted"
+                        tvDownloadStats.visibility = View.VISIBLE
+                        tvDownloadStats.text = message
+                        setVisualState(GlassBackgroundView.VisualState.IDLE, "PAUSED")
+                    }
+                }
+            })
+        }, "lfm3-hf-download").apply { start() }
+    }
+
+    private fun refreshQuickDownloads() {
+        quickDownloadContainer.removeAllViews()
+        for (b in ModelDownloader.ALL_BUNDLES) {
+            val installed = ModelDownloader.isInstalled(this, b)
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setBackgroundResource(if (installed) R.drawable.glass_pill_active_bg else R.drawable.glass_card_bg)
+                setPadding(dp(14), dp(10), dp(12), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) }
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    if (installed) {
+                        val dir = ModelDownloader.modelsDir(this@MainActivity)
+                        cfg.modelPath = File(dir, b.backbone.fileName).absolutePath
+                        cfg.mmprojPath = b.mmproj?.let { File(dir, it.fileName).absolutePath } ?: ""
+                        cfg.save(this@MainActivity)
+                        closeSheet()
+                        loadModelAsync()
+                    } else {
+                        startBundleDownload(b)
+                    }
+                }
+            }
+            val info = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val title = TextView(this).apply {
+                text = b.title
+                setTextColor(getColor(R.color.text_primary))
+                textSize = 13f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+            }
+            val sub = TextView(this).apply {
+                text = "${b.subtitle} • ${b.sizeLabel}"
+                setTextColor(getColor(R.color.text_secondary))
+                textSize = 11f
+            }
+            val action = TextView(this).apply {
+                text = if (installed) "Load" else "Get"
+                setTextColor(getColor(if (installed) R.color.accent_green else R.color.accent_cyan))
+                textSize = 12f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setBackgroundResource(R.drawable.glass_pill_bg)
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+            }
+            info.addView(title)
+            info.addView(sub)
+            card.addView(info)
+            card.addView(action)
+            quickDownloadContainer.addView(card)
+        }
+    }
+
     private fun openSheet() {
         btnStoragePerm.visibility = if (!Environment.isExternalStorageManager()) View.VISIBLE else View.GONE
+        refreshQuickDownloads()
         refreshModelList()
         buildTuningControls()
         sheetOverlay.visibility = View.VISIBLE
@@ -957,6 +1178,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        downloadCancel.set(true)
         stopLiveSession()
         audio.release()
         inferExec.execute { engine.unload() }
