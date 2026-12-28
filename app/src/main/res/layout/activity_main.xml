@@ -73,12 +73,24 @@
                     android:textStyle="bold" />
             </LinearLayout>
 
+            <!-- New Chat Button (clears context, keeps model warm) -->
+            <ImageButton
+                android:id="@+id/btnNewChat"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:layout_marginStart="8dp"
+                android:background="@drawable/glass_pill_bg"
+                android:contentDescription="New Chat"
+                android:padding="10dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_new_chat" />
+
             <!-- Settings Button -->
             <ImageButton
                 android:id="@+id/btnSettings"
                 android:layout_width="40dp"
                 android:layout_height="40dp"
-                android:layout_marginStart="10dp"
+                android:layout_marginStart="8dp"
                 android:background="@drawable/glass_pill_bg"
                 android:contentDescription="Settings"
                 android:padding="10dp"
@@ -104,7 +116,7 @@
             android:textColor="@color/text_secondary"
             android:textSize="10.5sp" />
 
-        <!-- Center Stage: Breathing Negative Space + Audio-Reactive Glass Orb -->
+        <!-- Center Stage: Breathing Negative Space + Audio-Reactive Glass Orb + Live Camera Preview -->
         <FrameLayout
             android:layout_width="match_parent"
             android:layout_height="0dp"
@@ -117,6 +129,119 @@
                 android:layout_gravity="center"
                 android:clickable="true"
                 android:focusable="true" />
+
+            <!-- Floating Camera Preview Card (shown when Vision Camera is open for LFM3-Omni) -->
+            <FrameLayout
+                android:id="@+id/cameraCard"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:layout_marginTop="12dp"
+                android:layout_marginBottom="40dp"
+                android:background="@drawable/glass_card_bg"
+                android:clipToOutline="true"
+                android:visibility="gone">
+
+                <TextureView
+                    android:id="@+id/cameraPreview"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent" />
+
+                <!-- Attached Frame Status Pill -->
+                <TextView
+                    android:id="@+id/tvVisionBadge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="top|start"
+                    android:layout_margin="12dp"
+                    android:background="@drawable/glass_pill_active_bg"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:paddingTop="4dp"
+                    android:paddingBottom="4dp"
+                    android:text="LIVE VISION"
+                    android:textColor="@color/text_primary"
+                    android:textSize="10.5sp"
+                    android:textStyle="bold" />
+
+                <!-- Close Camera Button -->
+                <ImageButton
+                    android:id="@+id/btnCameraClose"
+                    android:layout_width="34dp"
+                    android:layout_height="34dp"
+                    android:layout_gravity="top|end"
+                    android:layout_margin="10dp"
+                    android:background="@drawable/glass_pill_bg"
+                    android:contentDescription="Close camera"
+                    android:padding="8dp"
+                    android:scaleType="centerInside"
+                    android:src="@drawable/ic_close" />
+
+                <!-- Bottom Camera Action Bar -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="bottom"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:padding="12dp">
+
+                    <ImageButton
+                        android:id="@+id/btnGallery"
+                        android:layout_width="38dp"
+                        android:layout_height="38dp"
+                        android:background="@drawable/glass_pill_bg"
+                        android:contentDescription="Pick photo"
+                        android:padding="9dp"
+                        android:scaleType="centerInside"
+                        android:src="@drawable/ic_gallery" />
+
+                    <TextView
+                        android:id="@+id/btnSnapFrame"
+                        android:layout_width="0dp"
+                        android:layout_height="38dp"
+                        android:layout_marginStart="10dp"
+                        android:layout_marginEnd="10dp"
+                        android:layout_weight="1"
+                        android:background="@drawable/glass_pill_active_bg"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:text="Show Frame"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12.5sp"
+                        android:textStyle="bold" />
+
+                    <ImageButton
+                        android:id="@+id/btnFlipCamera"
+                        android:layout_width="38dp"
+                        android:layout_height="38dp"
+                        android:background="@drawable/glass_pill_bg"
+                        android:contentDescription="Flip camera"
+                        android:padding="9dp"
+                        android:scaleType="centerInside"
+                        android:src="@drawable/ic_flip_camera" />
+                </LinearLayout>
+            </FrameLayout>
+
+            <!-- Compact pill shown when a photo/frame is queued while camera preview is closed -->
+            <TextView
+                android:id="@+id/tvAttachedChip"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="bottom|center_horizontal"
+                android:layout_marginBottom="34dp"
+                android:background="@drawable/glass_pill_active_bg"
+                android:clickable="true"
+                android:focusable="true"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
+                android:paddingTop="4dp"
+                android:paddingBottom="4dp"
+                android:text="Image attached ×"
+                android:textColor="@color/accent_cyan"
+                android:textSize="11sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
 
             <TextView
                 android:id="@+id/tvStateLabel"
@@ -327,7 +452,7 @@
                 android:layout_height="40dp"
                 android:layout_weight="1"
                 android:background="@android:color/transparent"
-                android:hint="Ask LFM3..."
+                android:hint="Ask Aya..."
                 android:imeOptions="actionSend"
                 android:inputType="textCapSentences|textMultiLine"
                 android:maxLines="3"
@@ -353,8 +478,8 @@
             android:background="@drawable/glass_card_bg"
             android:gravity="center_vertical"
             android:orientation="horizontal"
-            android:paddingStart="10dp"
-            android:paddingEnd="10dp">
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp">
 
             <!-- Mode Switcher Pill (Live / Text / Think) -->
             <LinearLayout
@@ -377,7 +502,7 @@
                     android:gravity="center"
                     android:text="Live"
                     android:textColor="@color/text_primary"
-                    android:textSize="12sp"
+                    android:textSize="11.5sp"
                     android:textStyle="bold" />
 
                 <TextView
@@ -390,7 +515,7 @@
                     android:gravity="center"
                     android:text="Text"
                     android:textColor="@color/text_secondary"
-                    android:textSize="12sp" />
+                    android:textSize="11.5sp" />
 
                 <TextView
                     android:id="@+id/modeThink"
@@ -402,30 +527,42 @@
                     android:gravity="center"
                     android:text="Think"
                     android:textColor="@color/text_secondary"
-                    android:textSize="12sp" />
+                    android:textSize="11.5sp" />
             </LinearLayout>
 
             <!-- Primary Mic / Stop Orb Button -->
             <ImageButton
                 android:id="@+id/btnMic"
-                android:layout_width="50dp"
-                android:layout_height="50dp"
-                android:layout_marginStart="10dp"
-                android:layout_marginEnd="8dp"
+                android:layout_width="46dp"
+                android:layout_height="46dp"
+                android:layout_marginStart="8dp"
                 android:background="@drawable/glass_pill_active_bg"
                 android:contentDescription="Voice"
-                android:padding="13dp"
+                android:padding="12dp"
                 android:scaleType="centerInside"
                 android:src="@drawable/ic_mic" />
+
+            <!-- Camera Vision Toggle (for LFM3-Omni) -->
+            <ImageButton
+                android:id="@+id/btnCamera"
+                android:layout_width="38dp"
+                android:layout_height="38dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/glass_pill_bg"
+                android:contentDescription="Camera vision"
+                android:padding="9dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_camera" />
 
             <!-- Keyboard Toggle -->
             <ImageButton
                 android:id="@+id/btnKeyboard"
-                android:layout_width="42dp"
-                android:layout_height="42dp"
+                android:layout_width="38dp"
+                android:layout_height="38dp"
+                android:layout_marginStart="6dp"
                 android:background="@drawable/glass_pill_bg"
                 android:contentDescription="Keyboard"
-                android:padding="10dp"
+                android:padding="9dp"
                 android:scaleType="centerInside"
                 android:src="@drawable/ic_keyboard" />
         </LinearLayout>
@@ -502,7 +639,7 @@
                         android:background="@drawable/glass_card_bg"
                         android:fontFamily="monospace"
                         android:padding="12dp"
-                        android:text="Redmi Turbo 4 Pro (SM8735)"
+                        android:text="arm64-v8a Android Device"
                         android:textColor="@color/accent_teal"
                         android:textSize="11sp" />
 

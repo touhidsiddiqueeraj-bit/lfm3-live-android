@@ -78,6 +78,14 @@ class NativeEngine {
     fun resetConversation() = nativeResetConversation()
     fun cancel() = nativeCancel()
 
+    fun setPendingImage(rgb24: ByteArray, width: Int, height: Int): String? {
+        val raw = nativeSetPendingImage(rgb24, width, height)
+        return raw?.let { String(it, Charsets.UTF_8) }
+    }
+
+    fun clearPendingImage() = nativeClearPendingImage()
+    fun hasPendingImage(): Boolean = nativeHasPendingImage()
+
     fun beginVoiceTurn(cfg: EngineConfig): String? {
         val raw = nativeBeginVoiceTurn(cfg.systemPrompt, cfg.voice, cfg.language, OUT_MIXED)
         return raw?.let { String(it, Charsets.UTF_8) }
@@ -129,6 +137,9 @@ class NativeEngine {
     private external fun nativeGetModelDesc(): String
     private external fun nativeResetConversation()
     private external fun nativeCancel()
+    private external fun nativeSetPendingImage(rgb24: ByteArray, width: Int, height: Int): ByteArray?
+    private external fun nativeClearPendingImage()
+    private external fun nativeHasPendingImage(): Boolean
     private external fun nativeBeginVoiceTurn(
         systemPrompt: String, voice: String, language: String, outMode: Int
     ): ByteArray?

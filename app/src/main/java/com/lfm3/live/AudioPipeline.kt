@@ -1,8 +1,10 @@
 package com.lfm3.live
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
@@ -17,10 +19,11 @@ import kotlin.math.sqrt
 /**
  * Smooth, anti-screech full-duplex audio pipeline for Aya:
  * - Capture:  16 kHz mono PCM16 -> float32 (native LFM3 causal audio encoder rate)
- *             with hardware AcousticEchoCanceler + NoiseSuppressor via VOICE_COMMUNICATION.
+ *             with hardware AcousticEchoCanceler + NoiseSuppressor.
  * - Playback: 24 kHz mono F32 PCM (native LiquidCodec rate — ZERO resampling!)
- *             with a configurable 500 ms jitter prebuffer, soft-limiter / NaN guard,
- *             8 ms micro-fade-in/out on start/pause/underrun, and automatic mid-turn rebuffer.
+ *             routed to the main loudspeaker by default (USAGE_MEDIA + MODE_NORMAL),
+ *             automatically honoring Bluetooth / wired headsets when connected.
+ *             Optional Earpiece mode switches to USAGE_VOICE_COMMUNICATION.
  */
 class AudioPipeline {
 
@@ -49,6 +52,9 @@ class AudioPipeline {
     private var replyFinished = false
     private var notifiedStarted = false
 
+    @Volatile private var useSpeaker = true
+    @Volatile private var audioManager: AudioManager? = null
+
     private val recording = AtomicBoolean(false)
     private val playing = AtomicBoolean(false)
     private val playbackActive = AtomicBoolean(false)
@@ -58,11 +64,38 @@ class AudioPipeline {
     private var playThread: Thread? = null
     private var audioTrack: AudioTrack? = null
     private var playbackRate = DEFAULT_PLAYBACK_RATE
+    private var trackSpeakerMode = true
 
     @Volatile var onCaptureFrame: ((FloatArray, Int) -> Unit)? = null
     @Volatile var onPlaybackStarted: (() -> Unit)? = null
     @Volatile var onOutputRms: ((Float) -> Unit)? = null
     @Volatile var onPlaybackDrained: (() -> Unit)? = null
+
+    fun setSpeakerMode(context: Context, speaker: Boolean) {
+        audioManager = context.applicationContext.getSystemService(AudioManager::class.java)
+        val changed = (useSpeaker != speaker)
+        useSpeaker = speaker
+        applyAudioManagerMode()
+        if (changed && playing.get()) {
+            val rate = playbackRate
+            stopPlayback()
+            ensurePlayback(rate)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyAudioManagerMode() {
+        val am = audioManager ?: return
+        runCatching {
+            if (useSpeaker) {
+                am.mode = AudioManager.MODE_NORMAL
+                am.isSpeakerphoneOn = false
+            } else {
+                am.mode = AudioManager.MODE_IN_COMMUNICATION
+                am.isSpeakerphoneOn = false
+            }
+        }
+    }
 
     fun setPrebufferMs(ms: Int) {
         val clamped = ms.coerceIn(0, 1500)
@@ -103,9 +136,11 @@ class AudioPipeline {
     }
 
     fun ensurePlayback(sampleRate: Int = DEFAULT_PLAYBACK_RATE) {
-        if (playing.get() && playbackRate == sampleRate && audioTrack != null) return
+        if (playing.get() && playbackRate == sampleRate && trackSpeakerMode == useSpeaker && audioTrack != null) return
         stopPlayback()
         playbackRate = sampleRate
+        trackSpeakerMode = useSpeaker
+        applyAudioManagerMode()
         synchronized(ringLock) {
             prebufferSamples = (playbackRate * prebufferMs) / 1000
             rebufferSamples = (playbackRate * prebufferMs.coerceAtMost(300)) / 1000
@@ -116,13 +151,14 @@ class AudioPipeline {
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_FLOAT
         ).coerceAtLeast(8192)
-        // Generous ~250 ms hardware buffer prevents OS scheduler underruns on HyperOS 2.0
+        // Generous ~250 ms hardware buffer prevents OS scheduler underruns across Android devices
         val hwBytes = maxOf(minBytes * 4, sampleRate)
 
+        val usage = if (useSpeaker) AudioAttributes.USAGE_MEDIA else AudioAttributes.USAGE_VOICE_COMMUNICATION
         val track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setUsage(usage)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
             )
@@ -345,9 +381,14 @@ class AudioPipeline {
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(CAPTURE_FRAME_SAMPLES * 4)
 
+        val audioSource = if (useSpeaker) {
+            MediaRecorder.AudioSource.VOICE_RECOGNITION
+        } else {
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION
+        }
         val rec = try {
             AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                audioSource,
                 CAPTURE_RATE,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
@@ -402,8 +443,15 @@ class AudioPipeline {
         recordThread = null
     }
 
+    @Suppress("DEPRECATION")
     fun release() {
         stopCapture()
         stopPlayback()
+        runCatching {
+            audioManager?.let {
+                it.mode = AudioManager.MODE_NORMAL
+                it.isSpeakerphoneOn = false
+            }
+        }
     }
 }

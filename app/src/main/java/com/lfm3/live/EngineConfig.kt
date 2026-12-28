@@ -26,11 +26,11 @@ enum class HardwarePreset(
     val nCtx: Int,
     val pollLevel: Int
 ) {
-    // Tuned for Redmi Turbo 4 Pro (SM8735: 1x X4@3.21 + 3x A720@3.01 + 2x A720@2.80 + 2x A720@2.01)
-    TURBO_VOICE("turbo", "Turbo Voice", 4, 6, 512, 256, KvQuant.Q8_0, 8192, 50),
-    MAX_SPEED("max", "Max Speed", 6, 8, 512, 256, KvQuant.Q4_0, 4096, 80),
-    FULL_CTX_LOW_RAM("ctx32k", "32K Q4", 4, 6, 512, 128, KvQuant.Q4_0, 32768, 50),
-    COOL_BATTERY("cool", "Cool", 3, 4, 256, 128, KvQuant.Q4_0, 4096, 15)
+    // Universal presets dynamically pinned to each phone's fastest CPU cores
+    BALANCED("turbo", "Balanced", 4, 6, 512, 256, KvQuant.Q8_0, 8192, 100),
+    MAX_SPEED("max", "Max Speed", 6, 8, 512, 256, KvQuant.Q4_0, 4096, 100),
+    FULL_CTX_LOW_RAM("ctx32k", "32K Q4", 4, 6, 512, 128, KvQuant.Q4_0, 32768, 100),
+    COOL_BATTERY("cool", "Cool", 3, 4, 256, 128, KvQuant.Q4_0, 4096, 25)
 }
 
 data class EngineConfig(
@@ -45,8 +45,9 @@ data class EngineConfig(
     var flashAttn: Boolean = true,
     var useMmap: Boolean = true,
     var pinCores: Boolean = true,
-    var pollLevel: Int = 50,
+    var pollLevel: Int = 100,
     var appMode: AppMode = AppMode.LIVE_VOICE,
+    var useSpeaker: Boolean = true, // true = loudspeaker (Gemini Live style), false = earpiece
     var handsFreeVad: Boolean = true,
     var vadSensitivity: Float = 0.55f,
     var vadHangoverMs: Int = 750,
@@ -57,7 +58,7 @@ data class EngineConfig(
     var maxTokens: Int = 512,
     var textTemp: Float = 0.0f,
     var audioTemp: Float = -1.0f, // -1 uses GGUF recommended default
-    var presetId: String = HardwarePreset.TURBO_VOICE.id
+    var presetId: String = HardwarePreset.BALANCED.id
 ) {
     fun applyPreset(p: HardwarePreset) {
         presetId = p.id
@@ -87,6 +88,7 @@ data class EngineConfig(
             putBoolean("pinCores", pinCores)
             putInt("pollLevel", pollLevel)
             putInt("appMode", appMode.id)
+            putBoolean("useSpeaker", useSpeaker)
             putBoolean("handsFreeVad", handsFreeVad)
             putFloat("vadSensitivity", vadSensitivity)
             putInt("vadHangoverMs", vadHangoverMs)
@@ -137,8 +139,9 @@ data class EngineConfig(
                 flashAttn = true, // Always required for quantized Q4_0 / Q8_0 KV cache
                 useMmap = sp.getBoolean("useMmap", true),
                 pinCores = sp.getBoolean("pinCores", true),
-                pollLevel = sp.getInt("pollLevel", 50),
+                pollLevel = sp.getInt("pollLevel", 100),
                 appMode = AppMode.values().firstOrNull { it.id == modeId } ?: AppMode.LIVE_VOICE,
+                useSpeaker = sp.getBoolean("useSpeaker", true),
                 handsFreeVad = sp.getBoolean("handsFreeVad", true),
                 vadSensitivity = sp.getFloat("vadSensitivity", 0.55f),
                 vadHangoverMs = sp.getInt("vadHangoverMs", 750),
@@ -149,8 +152,8 @@ data class EngineConfig(
                 maxTokens = sp.getInt("maxTokens", 512),
                 textTemp = sp.getFloat("textTemp", 0.0f),
                 audioTemp = sp.getFloat("audioTemp", -1.0f),
-                presetId = sp.getString("presetId", HardwarePreset.TURBO_VOICE.id)
-                    ?: HardwarePreset.TURBO_VOICE.id
+                presetId = sp.getString("presetId", HardwarePreset.BALANCED.id)
+                    ?: HardwarePreset.BALANCED.id
             )
         }
     }

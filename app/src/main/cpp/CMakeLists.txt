@@ -5,9 +5,9 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
 
-# Aggressive release optimizations tuned for Snapdragon 8s Gen 4 (SM8735: Cortex-X4 + Cortex-A720)
-set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -DNDEBUG -fvisibility=hidden -ffunction-sections -fdata-sections")
-set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -DNDEBUG -fvisibility=hidden -ffunction-sections -fdata-sections")
+# Release optimizations for modern arm64-v8a Android devices (no fast-math to keep quantized accuracy exact)
+set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -DNDEBUG -fvisibility=hidden -ffunction-sections -fdata-sections -fno-semantic-interposition -fomit-frame-pointer")
+set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -DNDEBUG -fvisibility=hidden -ffunction-sections -fdata-sections -fno-semantic-interposition -fomit-frame-pointer")
 
 # Build llama.cpp leanly as static libraries linked directly into liblfm3_voice.so
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
@@ -21,12 +21,12 @@ set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
 set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
 set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
 
-# ARMv8.6-a + dotprod + i8mm + fp16 + bf16 covers Snapdragon 8s Gen 4 (Cortex-X4 + A720)
-# cleanly with zero SIGILL risk while unlocking all quantized INT8/FP16/BF16 SIMD paths.
+# ARMv8.2-a + dotprod + fp16 works broadly across Android 12+ arm64 phones (no i8mm/bf16 SIGILL),
+# while ARM KleidiAI compiles its own runtime-dispatched dotprod + i8mm + sve_i8mm microkernels.
 set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE) # Use explicit GGML pinned threadpools instead of libomp contention
 set(GGML_CPU_REPACK ON CACHE BOOL "" FORCE)
-set(GGML_CPU_ARM_ARCH "armv8.6-a+dotprod+i8mm+fp16+bf16" CACHE STRING "" FORCE)
+set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING "" FORCE)
 set(GGML_CPU_KLEIDIAI ON CACHE BOOL "" FORCE)
 set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
 set(GGML_STATIC ON CACHE BOOL "" FORCE)
@@ -60,7 +60,9 @@ target_include_directories(lfm3_voice PRIVATE
 
 target_compile_options(lfm3_voice PRIVATE
     -O3
-    -march=armv8.6-a+dotprod+i8mm+fp16+bf16
+    -march=armv8.2-a+dotprod+fp16
+    -fno-semantic-interposition
+    -fomit-frame-pointer
     -Wall
     -Wextra
     -Wno-unused-parameter

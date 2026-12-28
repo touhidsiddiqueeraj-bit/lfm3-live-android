@@ -12,8 +12,8 @@ android {
         applicationId = "com.lfm3.live"
         minSdk = 31
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2.0"
+        versionCode = 4
+        versionName = "1.3.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -38,7 +38,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Sign release APK with debug key for easy direct sideloading on Redmi Turbo 4 Pro
+            // Sign release APK with debug key for easy direct sideloading on any Android device
             signingConfig = signingConfigs.getByName("debug")
         }
         debug {

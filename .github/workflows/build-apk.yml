@@ -45,7 +45,7 @@ env:
   ANDROID_NDK_VERSION: "27.3.13750724"
   ANDROID_CMAKE_VERSION: "3.31.6"
   GRADLE_VERSION: "8.8"
-  OUTPUT_APK_NAME: "Aya-RedmiTurbo4Pro-arm64.apk"
+  OUTPUT_APK_NAME: "Aya-arm64.apk"
 
 jobs:
   build-apk:
@@ -144,7 +144,7 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Aya-RedmiTurbo4Pro-arm64
+          name: Aya-arm64
           path: |
             ${{ env.OUTPUT_APK_NAME }}
             SHA256SUMS.txt

@@ -208,9 +208,9 @@ llama_sampler * create_sampler(const llama_vocab * vocab, const TurnParams & p, 
         llama_sampler_chain_add(smpl, llama_sampler_init_logit_bias(
             n_vocab, (int32_t) biases.size(), biases.data()));
     }
-    if (p.repeat_penalty > 1.01f) {
+    if (p.repeat_penalty > 1.01f && p.text_temp > 0.001f) {
         llama_sampler_chain_add(smpl, llama_sampler_init_penalties(
-            n_vocab, 64, p.repeat_penalty, 0.0f, 0.0f));
+            n_vocab, 32, p.repeat_penalty, 0.0f, 0.0f));
     }
     if (p.text_temp <= 0.001f) {
         llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
@@ -370,6 +370,12 @@ struct Lfm3Engine::Impl {
     std::vector<float> h_state;
     TurnStats stats;
 
+    // Pending camera / photo frame for vision-capable models (protected by mutex)
+    std::vector<uint8_t> pending_img_rgb;
+    int32_t pending_img_w = 0;
+    int32_t pending_img_h = 0;
+    std::atomic<bool> has_pending_img{false};
+
     void resume_pools() {
         if (pool_decode) ggml_threadpool_resume(pool_decode);
         if (pool_batch && pool_batch != pool_decode) ggml_threadpool_resume(pool_batch);
@@ -513,11 +519,96 @@ struct Lfm3Engine::Impl {
         return true;
     }
 
+    void clear_pending_img_locked() {
+        pending_img_rgb.clear();
+        pending_img_w = 0;
+        pending_img_h = 0;
+        has_pending_img.store(false, std::memory_order_relaxed);
+    }
+
+    bool eval_pending_image(std::string & err) {
+        if (!has_pending_img.load(std::memory_order_relaxed) || pending_img_rgb.empty() ||
+            pending_img_w <= 0 || pending_img_h <= 0) {
+            return true;
+        }
+        if (!mctx || !caps.has_vision) {
+            clear_pending_img_locked();
+            err = "Loaded model does not support vision. Select Aya Omni (Voice + Vision) in Settings.";
+            return false;
+        }
+        // Leave modest headroom for prompt + image tokens + reply
+        if (n_past + 256 >= cfg.n_ctx) {
+            clear_pending_img_locked();
+            err = "Context nearly full. Tap New Chat to show a new image.";
+            return false;
+        }
+
+        const auto t0 = Clock::now();
+        mtmd_bitmap * bmp = mtmd_bitmap_init(
+            (uint32_t) pending_img_w,
+            (uint32_t) pending_img_h,
+            pending_img_rgb.data());
+        if (!bmp) {
+            clear_pending_img_locked();
+            err = "Failed to initialize vision bitmap.";
+            return false;
+        }
+        mtmd_input_chunks * chunks = mtmd_input_chunks_init();
+        if (!chunks) {
+            mtmd_bitmap_free(bmp);
+            clear_pending_img_locked();
+            err = "Failed to initialize vision chunks.";
+            return false;
+        }
+
+        const char * marker = mtmd_default_marker();
+        std::string text_with_marker = std::string(marker) + "\n";
+        mtmd_input_text inp{};
+        inp.text = text_with_marker.c_str();
+        inp.text_len = text_with_marker.size();
+        inp.add_special = false;
+        inp.parse_special = true;
+
+        const mtmd_bitmap * bmp_ptr = bmp;
+        int32_t tok_rc = mtmd_tokenize(mctx, chunks, &inp, &bmp_ptr, 1);
+        mtmd_bitmap_free(bmp);
+        if (tok_rc != 0) {
+            mtmd_input_chunks_free(chunks);
+            clear_pending_img_locked();
+            err = "Failed to tokenize camera image (rc=" + std::to_string(tok_rc) + ").";
+            return false;
+        }
+
+        const llama_pos img_pos = mtmd_helper_get_n_pos(chunks);
+        if (n_past + img_pos + 32 >= cfg.n_ctx) {
+            mtmd_input_chunks_free(chunks);
+            clear_pending_img_locked();
+            err = "Not enough free context for image (" + std::to_string(img_pos) + " tokens). Tap New Chat.";
+            return false;
+        }
+
+        llama_pos new_n_past = n_past;
+        int32_t eval_rc = mtmd_helper_eval_chunks(
+            mctx, lctx, chunks, n_past, 0, llama_n_batch(lctx), false, &new_n_past);
+        mtmd_input_chunks_free(chunks);
+        clear_pending_img_locked();
+
+        if (eval_rc != 0) {
+            err = cancel_requested.load() ? "Cancelled" : "Failed to encode camera image (rc=" + std::to_string(eval_rc) + ").";
+            return false;
+        }
+        ALOGI("Encoded camera frame %lld tokens in %.1f ms (n_past %d -> %d)",
+              (long long) img_pos, ms_since(t0), n_past, new_n_past);
+        n_past = new_n_past;
+        return true;
+    }
+
     void reset_internal() {
         stream.reset();
         gen.reset();
         resampler.reset();
         last_in_rate = 0;
+        clear_pending_img_locked();
         if (lctx) {
             llama_memory_clear(llama_get_memory(lctx), true);
         }
@@ -710,8 +801,8 @@ struct Lfm3Engine::Impl {
                 llama_sampler_accept(smpl.get(), sampled);
             }
 
-            // Emit live stats every 6 steps (minimal overhead)
-            if (cb.on_stats && (n_decoded % 6 == 0)) {
+            // Emit live stats every 12 steps (cuts /proc/self/statm + JNI overhead in half)
+            if (cb.on_stats && (n_decoded % 12 == 0)) {
                 double elapsed_ms = std::max(1.0, ms_since(gen_start));
                 stats.decode_tok_s = (float) ((n_decoded * 1000.0) / elapsed_ms);
                 stats.n_decoded = n_decoded;
@@ -908,7 +999,8 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
         return false;
     }
 
-    // 3. Attach pinned big-core threadpools tuned for Redmi Turbo 4 Pro (SM8735)
+    // 3. Attach pinned big-core threadpools tuned dynamically to the device's fastest CPU cluster
+    CpuTopology::elevate_current_thread(-10);
     auto p_dec = impl_->topo.make_pool_params(effective.n_threads, effective.poll_level, effective.pin_cores);
     auto p_bat = impl_->topo.make_pool_params(effective.n_threads_batch, effective.poll_level, effective.pin_cores);
     impl_->pool_decode = ggml_threadpool_new(&p_dec);
@@ -922,7 +1014,8 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
         if (!reuse_weights || !impl_->mctx) {
             mtmd_context_params mtp = mtmd_context_params_default();
             mtp.use_gpu          = false;
-            mtp.n_threads        = std::max(1, effective.n_threads_batch);
+            // Use fast decode core count so LiquidCodec/depthformer steps don't stall on slower efficiency cores
+            mtp.n_threads        = std::max(1, effective.n_threads);
             mtp.print_timings    = false;
             mtp.warmup           = false;
             mtp.flash_attn_type  = cparams.flash_attn_type;
@@ -997,6 +1090,7 @@ void Lfm3Engine::unload() {
     impl_->stream.reset();
     impl_->gen.ctx.reset();
     impl_->resampler.reset();
+    impl_->clear_pending_img_locked();
     if (impl_->mctx) {
         mtmd_free(impl_->mctx);
         impl_->mctx = nullptr;
@@ -1050,17 +1144,55 @@ void Lfm3Engine::request_cancel() {
     impl_->cancel_requested.store(true, std::memory_order_relaxed);
 }
 
+bool Lfm3Engine::set_pending_image_rgb(const uint8_t * rgb24, int32_t width, int32_t height, std::string & err) {
+    if (!rgb24 || width <= 0 || height <= 0) {
+        err = "Invalid image dimensions.";
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (!impl_->loaded.load()) {
+        err = "Load Aya Omni (Voice + Vision) first.";
+        return false;
+    }
+    if (!impl_->caps.has_vision) {
+        err = "Loaded model does not support vision. Select Aya Omni (Voice + Vision) in Settings.";
+        return false;
+    }
+    const size_t n_bytes = (size_t) width * (size_t) height * 3u;
+    impl_->pending_img_rgb.assign(rgb24, rgb24 + n_bytes);
+    impl_->pending_img_w = width;
+    impl_->pending_img_h = height;
+    impl_->has_pending_img.store(true, std::memory_order_relaxed);
+    ALOGI("Queued pending camera frame: %dx%d (%zu bytes)", width, height, n_bytes);
+    return true;
+}
+
+void Lfm3Engine::clear_pending_image() {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->clear_pending_img_locked();
+}
+
+bool Lfm3Engine::has_pending_image() const {
+    return impl_->has_pending_img.load(std::memory_order_relaxed);
+}
+
 bool Lfm3Engine::begin_voice_turn(const TurnParams & params, std::string & err) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (!impl_->loaded.load() || !impl_->mctx || !impl_->caps.has_audio_in) {
         err = "Load an LFM3-Audio-2B or LFM3-Omni-2B model with matching mmproj for voice chat.";
         return false;
     }
+    CpuTopology::elevate_current_thread(-10);
     impl_->cancel_requested.store(false);
     impl_->resume_pools();
 
     bool voice_out = (params.out_mode != OutputMode::TEXT) && impl_->caps.has_audio_out;
     if (!impl_->ensure_system_and_user_open(params, voice_out, err)) {
+        impl_->pause_pools();
+        return false;
+    }
+    // Attach queued camera/photo frame at the start of the user turn before streaming speech
+    if (!impl_->eval_pending_image(err)) {
         impl_->pause_pools();
         return false;
     }
@@ -1115,6 +1247,7 @@ void Lfm3Engine::commit_voice_turn(const TurnParams & params, const EngineCallba
         if (cb.on_done) cb.on_done(false, "Model not loaded");
         return;
     }
+    CpuTopology::elevate_current_thread(-10);
     impl_->cancel_requested.store(false);
     impl_->resume_pools();
 
@@ -1128,6 +1261,13 @@ void Lfm3Engine::commit_voice_turn(const TurnParams & params, const EngineCallba
             return;
         }
         impl_->stream.reset();
+    }
+
+    // If user snapped a frame mid-utterance, encode it before closing the user turn
+    if (!impl_->eval_pending_image(err)) {
+        impl_->pause_pools();
+        if (cb.on_done) cb.on_done(false, err);
+        return;
     }
 
     auto user_end = tokenize_str(impl_->vocab, "<|im_end|>\n", true);
@@ -1148,12 +1288,19 @@ void Lfm3Engine::run_text_turn(const std::string & user_text, const TurnParams &
         if (cb.on_done) cb.on_done(false, "Model not loaded");
         return;
     }
+    CpuTopology::elevate_current_thread(-10);
     impl_->cancel_requested.store(false);
     impl_->resume_pools();
 
     std::string err;
     bool use_voice_out = (params.out_mode != OutputMode::TEXT) && impl_->caps.has_audio_out;
     if (!impl_->ensure_system_and_user_open(params, use_voice_out, err)) {
+        impl_->pause_pools();
+        if (cb.on_done) cb.on_done(false, err);
+        return;
+    }
+
+    if (!impl_->eval_pending_image(err)) {
         impl_->pause_pools();
         if (cb.on_done) cb.on_done(false, err);
         return;

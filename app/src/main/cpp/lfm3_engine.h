@@ -27,13 +27,13 @@ struct LoadConfig {
     int32_t     n_ctx           = 8192;
     int32_t     n_batch         = 512;
     int32_t     n_ubatch        = 256;
-    int32_t     n_threads       = 4; // decode threads (pinned to X4 + top A720s)
+    int32_t     n_threads       = 4; // decode threads (pinned to fastest big/prime cores)
     int32_t     n_threads_batch = 6; // prefill threads
     KvCacheType kv_type         = KvCacheType::Q8_0;
     bool        flash_attn      = true;
     bool        use_mmap        = true;
     bool        pin_cores       = true;
-    uint32_t    poll_level      = 50;
+    uint32_t    poll_level      = 100; // active spin-wait (pools pause when idle for 0% drain)
 };
 
 struct ModelCapabilities {
@@ -63,7 +63,7 @@ struct TurnParams {
     float       text_top_p    = 0.9f;
     int32_t     text_top_k    = 40;
     float       audio_temp    = -1.0f; // < 0 uses GGUF recommended default
-    float       repeat_penalty = 1.05f;
+    float       repeat_penalty = 1.0f; // Skip 128K-vocab penalty pass in greedy/voice mode
 };
 
 struct TurnStats {
@@ -118,6 +118,11 @@ public:
 
     void reset_conversation();
     void request_cancel();
+
+    // Pending camera / photo frame for vision-capable models (e.g. LFM3-Omni-2B)
+    bool set_pending_image_rgb(const uint8_t * rgb24, int32_t width, int32_t height, std::string & err);
+    void clear_pending_image();
+    bool has_pending_image() const;
 
     // Streaming real-time voice turn:
     // 1. begin_voice_turn() opens the user turn + causal audio stream

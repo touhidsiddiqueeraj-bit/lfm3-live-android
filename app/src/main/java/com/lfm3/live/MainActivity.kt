@@ -13,10 +13,12 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.TextureView
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -40,9 +42,13 @@ class MainActivity : Activity() {
     private lateinit var cfg: EngineConfig
     private val engine = NativeEngine()
     private val audio = AudioPipeline()
+    private lateinit var cameraHelper: CameraHelper
     private val ui = Handler(Looper.getMainLooper())
     private val inferExec = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "lfm3-infer").apply { priority = Thread.MAX_PRIORITY }
+        Thread({
+            runCatching { Process.setThreadPriority(-10) }
+            r.run()
+        }, "aya-infer").apply { priority = Thread.MAX_PRIORITY }
     }
 
     private lateinit var bgAurora: GlassBackgroundView
@@ -50,8 +56,17 @@ class MainActivity : Activity() {
     private lateinit var statusDot: View
     private lateinit var tvModelName: TextView
     private lateinit var tvKvBadge: TextView
+    private lateinit var btnNewChat: ImageButton
     private lateinit var tvTelemetry: TextView
     private lateinit var liveOrb: LiveOrbView
+    private lateinit var cameraCard: FrameLayout
+    private lateinit var cameraPreview: TextureView
+    private lateinit var tvVisionBadge: TextView
+    private lateinit var btnCameraClose: ImageButton
+    private lateinit var btnGallery: ImageButton
+    private lateinit var btnSnapFrame: TextView
+    private lateinit var btnFlipCamera: ImageButton
+    private lateinit var tvAttachedChip: TextView
     private lateinit var tvStateLabel: TextView
     private lateinit var loadProgress: ProgressBar
     private lateinit var captionCard: LinearLayout
@@ -66,6 +81,7 @@ class MainActivity : Activity() {
     private lateinit var modeText: TextView
     private lateinit var modeThink: TextView
     private lateinit var btnMic: ImageButton
+    private lateinit var btnCamera: ImageButton
     private lateinit var btnKeyboard: ImageButton
 
     private lateinit var setupCard: LinearLayout
@@ -95,6 +111,8 @@ class MainActivity : Activity() {
     private val downloadCancel = AtomicBoolean(false)
     private var downloadThread: Thread? = null
     private var activeDownloadBundle: ModelBundle = ModelDownloader.FAST_VOICE
+    private var cameraOpen = false
+    private var frameAttached = false
 
     private val replyBuf = StringBuilder()
     private val thinkBuf = StringBuilder()
@@ -108,6 +126,8 @@ class MainActivity : Activity() {
     private val REQ_AUDIO = 101
     private val REQ_PICK_GGUF = 102
     private val REQ_AUDIO_SOFT = 103
+    private val REQ_CAMERA = 104
+    private val REQ_PICK_IMAGE = 105
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -116,6 +136,9 @@ class MainActivity : Activity() {
         setContentView(R.layout.activity_main)
 
         cfg = EngineConfig.load(this)
+        cameraHelper = CameraHelper(this).apply {
+            onError = { msg -> ui.post { toast(msg) } }
+        }
         bindViews()
         applyEdgeToEdgeInsets()
         applyGlassBlur()
@@ -124,8 +147,10 @@ class MainActivity : Activity() {
 
         engine.vadConfigure(cfg.vadSensitivity, cfg.vadHangoverMs)
         audio.setPrebufferMs(cfg.replyBufferMs)
+        audio.setSpeakerMode(this, cfg.useSpeaker)
         val hw = runCatching { engine.detectHardware() }.getOrDefault("arm64-v8a")
-        tvHwInfo.text = "Redmi Turbo 4 Pro • $hw"
+        val deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Device"
+        tvHwInfo.text = "$deviceName • $hw"
 
         updateModeUI()
         updateBadges()
@@ -169,8 +194,17 @@ class MainActivity : Activity() {
         statusDot = findViewById(R.id.statusDot)
         tvModelName = findViewById(R.id.tvModelName)
         tvKvBadge = findViewById(R.id.tvKvBadge)
+        btnNewChat = findViewById(R.id.btnNewChat)
         tvTelemetry = findViewById(R.id.tvTelemetry)
         liveOrb = findViewById(R.id.liveOrb)
+        cameraCard = findViewById(R.id.cameraCard)
+        cameraPreview = findViewById(R.id.cameraPreview)
+        tvVisionBadge = findViewById(R.id.tvVisionBadge)
+        btnCameraClose = findViewById(R.id.btnCameraClose)
+        btnGallery = findViewById(R.id.btnGallery)
+        btnSnapFrame = findViewById(R.id.btnSnapFrame)
+        btnFlipCamera = findViewById(R.id.btnFlipCamera)
+        tvAttachedChip = findViewById(R.id.tvAttachedChip)
         tvStateLabel = findViewById(R.id.tvStateLabel)
         setupCard = findViewById(R.id.setupCard)
         tvSetupTitle = findViewById(R.id.tvSetupTitle)
@@ -193,6 +227,7 @@ class MainActivity : Activity() {
         modeText = findViewById(R.id.modeText)
         modeThink = findViewById(R.id.modeThink)
         btnMic = findViewById(R.id.btnMic)
+        btnCamera = findViewById(R.id.btnCamera)
         btnKeyboard = findViewById(R.id.btnKeyboard)
 
         sheetOverlay = findViewById(R.id.sheetOverlay)
@@ -226,6 +261,7 @@ class MainActivity : Activity() {
 
     private fun wireControls() {
         findViewById<View>(R.id.modelPill).setOnClickListener { openSheet() }
+        btnNewChat.setOnClickListener { startNewChat() }
         findViewById<View>(R.id.btnSettings).setOnClickListener { openSheet() }
         findViewById<View>(R.id.btnCloseSheet).setOnClickListener { closeSheet() }
         sheetOverlay.setOnClickListener { closeSheet() }
@@ -233,6 +269,16 @@ class MainActivity : Activity() {
 
         liveOrb.setOnClickListener { handlePrimaryOrbAction() }
         btnMic.setOnClickListener { handlePrimaryOrbAction() }
+
+        btnCamera.setOnClickListener { toggleCameraPanel() }
+        btnCameraClose.setOnClickListener { closeCameraPanel() }
+        btnFlipCamera.setOnClickListener {
+            cameraHelper.flipCamera()
+            tvVisionBadge.text = if (cameraHelper.isFrontFacing()) "LIVE VISION • FRONT" else "LIVE VISION"
+        }
+        btnSnapFrame.setOnClickListener { captureCurrentCameraFrame(showToast = true) }
+        btnGallery.setOnClickListener { openImagePicker() }
+        tvAttachedChip.setOnClickListener { clearAttachedFrame() }
 
         btnOneTapDownload.setOnClickListener {
             if (!isDownloading.get()) {
@@ -559,12 +605,25 @@ class MainActivity : Activity() {
 
     private fun openVoiceTurnAsync(preRoll: List<FloatArray> = emptyList(), first: FloatArray? = null) {
         if (!voiceTurnOpen.compareAndSet(false, true)) return
+        // If user has live camera open while speaking, automatically attach the current frame!
+        val liveImg = if (cameraOpen && !frameAttached && caps.hasVision) {
+            cameraHelper.captureRgb24(512)
+        } else null
         inferExec.execute {
+            if (liveImg != null) {
+                val imgErr = engine.setPendingImage(liveImg.rgb24, liveImg.width, liveImg.height)
+                if (imgErr == null) {
+                    ui.post { updateAttachedUI(true, "Frame sent") }
+                }
+            }
             val err = engine.beginVoiceTurn(cfg)
             if (err != null) {
                 voiceTurnOpen.set(false)
                 ui.post { toast(err) }
                 return@execute
+            }
+            if (frameAttached || liveImg != null) {
+                ui.post { updateAttachedUI(false) }
             }
             for (frame in preRoll) {
                 engine.pushVoicePcm(frame, frame.size, AudioPipeline.CAPTURE_RATE)
@@ -599,6 +658,9 @@ class MainActivity : Activity() {
         if (isGenerating.get()) {
             interruptGeneration()
         }
+        val liveImg = if (cameraOpen && !frameAttached && caps.hasVision) {
+            cameraHelper.captureRgb24(512)
+        } else null
         etPrompt.setText("")
         hideKeyboard()
         clearCaptions()
@@ -610,6 +672,10 @@ class MainActivity : Activity() {
             if (cfg.appMode == AppMode.DEEP_THINK) "REASONING" else "THINKING"
         )
         inferExec.execute {
+            if (liveImg != null) {
+                engine.setPendingImage(liveImg.rgb24, liveImg.width, liveImg.height)
+            }
+            ui.post { updateAttachedUI(false) }
             engine.runTextTurn(text, cfg, makeStreamListener())
         }
     }
@@ -1054,8 +1120,8 @@ class MainActivity : Activity() {
             tuningContainer.addView(row)
         }
 
-        // Hardware presets for Redmi Turbo 4 Pro
-        addSection("REDMI TURBO 4 PRO PRESET (SM8735)")
+        // Universal performance presets
+        addSection("PERFORMANCE PRESET")
         addChipRow(HardwarePreset.values().map { it.label to (cfg.presetId == it.id) }) { idx ->
             cfg.applyPreset(HardwarePreset.values()[idx])
             cfg.save(this)
@@ -1088,7 +1154,7 @@ class MainActivity : Activity() {
         }
 
         // Threading
-        addSection("DECODE THREADS (PINNED TO X4 + A720)")
+        addSection("DECODE THREADS (FAST CORES)")
         val tOptions = intArrayOf(2, 3, 4, 6, 8)
         addChipRow(tOptions.map { "${it}T" to (cfg.nThreads == it) }) { idx ->
             cfg.nThreads = tOptions[idx]
@@ -1103,6 +1169,17 @@ class MainActivity : Activity() {
             "mmap: ${if (cfg.useMmap) "ON" else "OFF"}" to cfg.useMmap
         )) { idx ->
             if (idx == 0) cfg.pinCores = !cfg.pinCores else cfg.useMmap = !cfg.useMmap
+            cfg.save(this)
+        }
+
+        // Audio output routing (default Speaker like Gemini Live; Bluetooth/wired headsets auto-override)
+        addSection("AUDIO OUTPUT")
+        addChipRow(listOf(
+            "Speaker" to cfg.useSpeaker,
+            "Earpiece" to !cfg.useSpeaker
+        )) { idx ->
+            cfg.useSpeaker = (idx == 0)
+            audio.setSpeakerMode(this, cfg.useSpeaker)
             cfg.save(this)
         }
 
@@ -1166,18 +1243,134 @@ class MainActivity : Activity() {
         tuningContainer.addView(etSys)
     }
 
+    private fun startNewChat() {
+        stopLiveSession()
+        clearAttachedFrame()
+        inferExec.execute {
+            engine.resetConversation()
+            ui.post {
+                clearCaptions()
+                refreshTelemetry(0f, 0f, engine.getRssMb(), 0, if (loadedCtx > 0) loadedCtx else cfg.nCtx)
+                toast("New chat started")
+            }
+        }
+    }
+
+    private fun toggleCameraPanel() {
+        if (cameraOpen) {
+            closeCameraPanel()
+            return
+        }
+        if (!caps.loaded || !caps.hasVision) {
+            android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Vision requires Aya Omni")
+                .setMessage("The current model does not include a vision encoder. Download or load Aya Omni (Voice + Vision) in Settings to show camera frames or photos.")
+                .setPositiveButton("Open Models") { _, _ -> openSheet() }
+                .setNegativeButton("Close", null)
+                .show()
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
+            return
+        }
+        openCameraPanel()
+    }
+
+    private fun openCameraPanel() {
+        cameraOpen = true
+        liveOrb.visibility = View.INVISIBLE
+        cameraCard.visibility = View.VISIBLE
+        btnCamera.setBackgroundResource(R.drawable.glass_pill_active_bg)
+        tvVisionBadge.text = if (frameAttached) "FRAME READY" else if (cameraHelper.isFrontFacing()) "LIVE VISION • FRONT" else "LIVE VISION"
+        cameraHelper.start(cameraPreview)
+    }
+
+    private fun closeCameraPanel() {
+        cameraOpen = false
+        cameraHelper.stop()
+        cameraCard.visibility = View.GONE
+        liveOrb.visibility = View.VISIBLE
+        btnCamera.setBackgroundResource(R.drawable.glass_pill_bg)
+    }
+
+    private fun captureCurrentCameraFrame(showToast: Boolean) {
+        val img = cameraHelper.captureRgb24(512)
+        if (img == null) {
+            if (showToast) toast("Camera warming up — try again")
+            return
+        }
+        inferExec.execute {
+            val err = engine.setPendingImage(img.rgb24, img.width, img.height)
+            ui.post {
+                if (err != null) {
+                    toast(err)
+                } else {
+                    updateAttachedUI(true, "Frame ready • Speak or type")
+                    if (showToast) toast("Frame attached (${img.width}×${img.height})")
+                }
+            }
+        }
+    }
+
+    private fun openImagePicker() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "image/*"
+        }
+        startActivityForResult(intent, REQ_PICK_IMAGE)
+    }
+
+    private fun handlePickedImage(uri: Uri) {
+        toast("Preparing photo…")
+        inferExec.execute {
+            val img = runCatching { CameraHelper.decodeUriToRgb24(this, uri, 512) }.getOrNull()
+            if (img == null) {
+                ui.post { toast("Could not decode image") }
+                return@execute
+            }
+            val err = engine.setPendingImage(img.rgb24, img.width, img.height)
+            ui.post {
+                if (err != null) {
+                    toast(err)
+                } else {
+                    updateAttachedUI(true, "Photo ready • Speak or type")
+                    toast("Photo attached (${img.width}×${img.height})")
+                }
+            }
+        }
+    }
+
+    private fun clearAttachedFrame() {
+        updateAttachedUI(false)
+        inferExec.execute { engine.clearPendingImage() }
+    }
+
+    private fun updateAttachedUI(attached: Boolean, badgeText: String = "FRAME READY") {
+        frameAttached = attached
+        tvAttachedChip.visibility = if (attached && !cameraOpen) View.VISIBLE else View.GONE
+        if (cameraOpen) {
+            tvVisionBadge.text = if (attached) badgeText else if (cameraHelper.isFrontFacing()) "LIVE VISION • FRONT" else "LIVE VISION"
+            btnSnapFrame.text = if (attached) "Retake Frame" else "Show Frame"
+        }
+    }
+
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_AUDIO && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
             handlePrimaryOrbAction()
+        } else if (requestCode == REQ_CAMERA && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            openCameraPanel()
         }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQ_PICK_GGUF && resultCode == RESULT_OK) {
-            val uri = data?.data ?: return
-            importGgufFromUri(uri)
+        if (resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        when (requestCode) {
+            REQ_PICK_GGUF -> importGgufFromUri(uri)
+            REQ_PICK_IMAGE -> handlePickedImage(uri)
         }
     }
 
@@ -1227,8 +1420,18 @@ class MainActivity : Activity() {
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
+    override fun onPause() {
+        if (cameraOpen) {
+            cameraHelper.stop()
+        }
+        super.onPause()
+    }
+
     override fun onResume() {
         super.onResume()
+        if (cameraOpen) {
+            cameraHelper.start(cameraPreview)
+        }
         if (sheetOverlay.visibility == View.VISIBLE) {
             btnStoragePerm.visibility = if (!Environment.isExternalStorageManager()) View.VISIBLE else View.GONE
             refreshModelList()
@@ -1237,6 +1440,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         downloadCancel.set(true)
+        cameraHelper.stop()
         stopLiveSession()
         audio.release()
         inferExec.execute { engine.unload() }

@@ -14,7 +14,7 @@ import kotlin.math.sin
 
 /**
  * Gemini-Live-inspired frosted glass orb with real-time audio reactivity.
- * Zero object allocations inside onDraw() for buttery 120Hz on Redmi Turbo 4 Pro.
+ * Zero object allocations inside onDraw() for smooth 120Hz rendering.
  */
 class LiveOrbView @JvmOverloads constructor(
     context: Context,

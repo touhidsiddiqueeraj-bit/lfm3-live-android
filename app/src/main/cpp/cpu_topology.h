@@ -10,6 +10,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <sys/resource.h>
 #include <unistd.h>
 #include <vector>
 
@@ -23,6 +24,12 @@ struct CpuCore {
 struct CpuTopology {
     std::vector<CpuCore> cores_desc; // sorted fastest -> slowest
     std::string summary;
+
+    static void elevate_current_thread(int nice_level = -10) {
+        // SCHED_FIFO fails with EPERM on unrooted Android; lowering nice value works safely
+        // and worker threads spawned by ggml_threadpool_new() inherit this scheduling priority.
+        setpriority(PRIO_PROCESS, 0, nice_level);
+    }
 
     static CpuTopology detect() {
         CpuTopology topo;
@@ -45,7 +52,7 @@ struct CpuTopology {
                              return a.id > b.id; // prefer higher CPU indices on ties
                          });
 
-        // Build compact summary like "8c: 1x3.21G 3x3.01G 2x2.80G 2x2.01G"
+        // Build compact summary like "8c: 1x3.2G 3x3.0G 4x2.0G"
         std::map<long, int, std::greater<long>> clusters;
         for (const auto & c : topo.cores_desc) {
             long bucket = c.max_freq_khz > 0 ? (c.max_freq_khz + 5000) / 10000 : 0;
@@ -79,7 +86,8 @@ struct CpuTopology {
         } else {
             p.strict_cpu = false;
         }
-        p.prio = GGML_SCHED_PRIO_HIGH;
+        // Use NORMAL here to avoid failed SCHED_FIFO EPERM calls; workers inherit elevated nice level
+        p.prio = GGML_SCHED_PRIO_NORMAL;
         p.poll = poll_level;
         p.paused = true; // start idle to save battery until a turn begins
         return p;

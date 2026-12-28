@@ -193,6 +193,37 @@ Java_com_lfm3_live_NativeEngine_nativeCancel(JNIEnv * /*env*/, jobject /*thiz*/)
 }
 
 JNIEXPORT jbyteArray JNICALL
+Java_com_lfm3_live_NativeEngine_nativeSetPendingImage(
+        JNIEnv * env, jobject /*thiz*/,
+        jbyteArray rgb24, jint width, jint height) {
+    if (!rgb24 || width <= 0 || height <= 0) {
+        return to_jbytes(env, "Invalid image frame");
+    }
+    const jsize expected = (jsize) ((int64_t) width * (int64_t) height * 3);
+    const jsize len = env->GetArrayLength(rgb24);
+    if (len < expected) {
+        return to_jbytes(env, "Truncated RGB image buffer");
+    }
+    std::vector<uint8_t> buf((size_t) expected);
+    env->GetByteArrayRegion(rgb24, 0, expected, reinterpret_cast<jbyte *>(buf.data()));
+    std::string err;
+    if (!g_engine.set_pending_image_rgb(buf.data(), width, height, err)) {
+        return to_jbytes(env, err);
+    }
+    return nullptr;
+}
+
+JNIEXPORT void JNICALL
+Java_com_lfm3_live_NativeEngine_nativeClearPendingImage(JNIEnv * /*env*/, jobject /*thiz*/) {
+    g_engine.clear_pending_image();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_lfm3_live_NativeEngine_nativeHasPendingImage(JNIEnv * /*env*/, jobject /*thiz*/) {
+    return g_engine.has_pending_image() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jbyteArray JNICALL
 Java_com_lfm3_live_NativeEngine_nativeBeginVoiceTurn(
         JNIEnv * env, jobject /*thiz*/,
         jstring system_prompt, jstring voice, jstring language, jint out_mode) {
