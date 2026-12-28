@@ -10,35 +10,49 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.os.Process
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * Ultra-low-latency full-duplex audio pipeline tuned for LFM3-Audio/Omni:
- * - Capture:  16 kHz mono PCM16 -> float32 (native LFM3 causal audio encoder rate!)
+ * Smooth, anti-screech full-duplex audio pipeline for Aya:
+ * - Capture:  16 kHz mono PCM16 -> float32 (native LFM3 causal audio encoder rate)
  *             with hardware AcousticEchoCanceler + NoiseSuppressor via VOICE_COMMUNICATION.
- * - Playback: 24 kHz mono F32 PCM (native LiquidCodec rate — ZERO resampling or format copy!)
- *             driven by a circular FloatArray ring buffer + real-time playback thread.
+ * - Playback: 24 kHz mono F32 PCM (native LiquidCodec rate — ZERO resampling!)
+ *             with a configurable 500 ms jitter prebuffer, soft-limiter / NaN guard,
+ *             8 ms micro-fade-in/out on start/pause/underrun, and automatic mid-turn rebuffer.
  */
 class AudioPipeline {
 
     companion object {
         const val CAPTURE_RATE = 16000
-        const val CAPTURE_FRAME_SAMPLES = 640 // 40ms low-latency frames
+        const val CAPTURE_FRAME_SAMPLES = 640 // 40 ms low-latency frames
         const val DEFAULT_PLAYBACK_RATE = 24000
+        private const val FADE_SAMPLES = 192 // ~8 ms @ 24 kHz eliminates clicks/pops
+        private const val ECHO_TAIL_MS = 220L
     }
 
-    // Ring buffer holds ~20 seconds of 24 kHz mono float32 PCM (~1.9 MB static, zero GC!)
-    private val ringCap = DEFAULT_PLAYBACK_RATE * 20
+    // Ring buffer holds 30 seconds of 24 kHz mono float32 PCM (~2.88 MB static, zero GC!)
+    private val ringCap = DEFAULT_PLAYBACK_RATE * 30
     private val ringBuf = FloatArray(ringCap)
     private var readPos = 0
     private var writePos = 0
     private var buffered = 0
     private val ringLock = Object()
 
+    private var prebufferMs = 500
+    private var prebufferSamples = (DEFAULT_PLAYBACK_RATE * prebufferMs) / 1000
+    private var rebufferSamples = (DEFAULT_PLAYBACK_RATE * 250) / 1000
+
+    private var waitingPrebuffer = true
+    private var needFadeIn = true
+    private var replyFinished = false
+    private var notifiedStarted = false
+
     private val recording = AtomicBoolean(false)
     private val playing = AtomicBoolean(false)
     private val playbackActive = AtomicBoolean(false)
+    @Volatile private var lastAudioWriteMs = 0L
 
     private var recordThread: Thread? = null
     private var playThread: Thread? = null
@@ -46,19 +60,64 @@ class AudioPipeline {
     private var playbackRate = DEFAULT_PLAYBACK_RATE
 
     @Volatile var onCaptureFrame: ((FloatArray, Int) -> Unit)? = null
+    @Volatile var onPlaybackStarted: (() -> Unit)? = null
     @Volatile var onOutputRms: ((Float) -> Unit)? = null
     @Volatile var onPlaybackDrained: (() -> Unit)? = null
+
+    fun setPrebufferMs(ms: Int) {
+        val clamped = ms.coerceIn(0, 1500)
+        synchronized(ringLock) {
+            prebufferMs = clamped
+            prebufferSamples = (playbackRate * clamped) / 1000
+            rebufferSamples = (playbackRate * clamped.coerceAtMost(300)) / 1000
+            ringLock.notifyAll()
+        }
+    }
+
+    fun beginReply() {
+        synchronized(ringLock) {
+            waitingPrebuffer = prebufferSamples > 0
+            needFadeIn = true
+            replyFinished = false
+            notifiedStarted = false
+            ringLock.notifyAll()
+        }
+    }
+
+    fun finishReply() {
+        synchronized(ringLock) {
+            replyFinished = true
+            ringLock.notifyAll()
+        }
+    }
+
+    /** Soft-limit float32 PCM and scrub NaN/Inf so quantized codec spikes never screech. */
+    private fun sanitizeSample(v: Float): Float {
+        if (!v.isFinite()) return 0f
+        val av = abs(v)
+        if (av <= 0.85f) return v
+        val sign = if (v >= 0f) 1f else -1f
+        val excess = av - 0.85f
+        val compressed = 0.85f + (excess / (1f + excess * 6f)) * 0.12f
+        return sign * compressed.coerceAtMost(0.97f)
+    }
 
     fun ensurePlayback(sampleRate: Int = DEFAULT_PLAYBACK_RATE) {
         if (playing.get() && playbackRate == sampleRate && audioTrack != null) return
         stopPlayback()
         playbackRate = sampleRate
+        synchronized(ringLock) {
+            prebufferSamples = (playbackRate * prebufferMs) / 1000
+            rebufferSamples = (playbackRate * prebufferMs.coerceAtMost(300)) / 1000
+        }
 
         val minBytes = AudioTrack.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_FLOAT
-        ).coerceAtLeast(4096)
+        ).coerceAtLeast(8192)
+        // Generous ~250 ms hardware buffer prevents OS scheduler underruns on HyperOS 2.0
+        val hwBytes = maxOf(minBytes * 4, sampleRate)
 
         val track = AudioTrack.Builder()
             .setAudioAttributes(
@@ -74,7 +133,7 @@ class AudioPipeline {
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build()
             )
-            .setBufferSizeInBytes(minBytes * 2)
+            .setBufferSizeInBytes(hwBytes)
             .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
@@ -85,21 +144,63 @@ class AudioPipeline {
 
         playThread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            val chunk = FloatArray(960) // 40ms @ 24 kHz
+            val chunk = FloatArray(960) // 40 ms @ 24 kHz
             var wasSpeaking = false
+            var lastSample = 0f
+
             while (playing.get()) {
                 var count = 0
+                var applyFadeIn = false
+                var applyFadeOut = false
+                var fireStarted = false
+                var fireDrained = false
+
                 synchronized(ringLock) {
-                    while (buffered == 0 && playing.get()) {
-                        if (wasSpeaking && playbackActive.get()) {
-                            wasSpeaking = false
-                            playbackActive.set(false)
-                            onOutputRms?.invoke(0f)
-                            onPlaybackDrained?.invoke()
+                    while (playing.get()) {
+                        val threshold = if (!notifiedStarted) prebufferSamples else rebufferSamples
+                        val ready = if (buffered == 0) {
+                            false
+                        } else if (waitingPrebuffer) {
+                            buffered >= threshold || replyFinished
+                        } else {
+                            true
                         }
-                        try { ringLock.wait(25) } catch (_: InterruptedException) {}
+
+                        if (ready) {
+                            if (waitingPrebuffer) {
+                                waitingPrebuffer = false
+                                applyFadeIn = true
+                            } else if (needFadeIn) {
+                                applyFadeIn = true
+                            }
+                            needFadeIn = false
+                            if (!notifiedStarted) {
+                                notifiedStarted = true
+                                fireStarted = true
+                            }
+                            break
+                        }
+
+                        if (buffered == 0 && wasSpeaking) {
+                            if (replyFinished) {
+                                // Cleanly finished playing entire reply
+                                wasSpeaking = false
+                                notifiedStarted = false
+                                waitingPrebuffer = prebufferSamples > 0
+                                playbackActive.set(false)
+                                fireDrained = true
+                            } else {
+                                // Mid-sentence underrun: pause briefly and rebuffer cleanly instead of stuttering!
+                                waitingPrebuffer = prebufferSamples > 0
+                                needFadeIn = true
+                            }
+                        }
+
+                        if (fireDrained) break
+                        try { ringLock.wait(20) } catch (_: InterruptedException) {}
                     }
-                    if (playing.get()) {
+
+                    if (playing.get() && !fireDrained && buffered > 0) {
                         count = min(chunk.size, buffered)
                         var i = 0
                         while (i < count) {
@@ -108,12 +209,46 @@ class AudioPipeline {
                             i++
                         }
                         buffered -= count
+                        // If buffer just emptied mid-sentence, fade out tail cleanly to avoid pop!
+                        if (buffered == 0 && !replyFinished) {
+                            applyFadeOut = true
+                            waitingPrebuffer = prebufferSamples > 0
+                            needFadeIn = true
+                        }
                     }
                 }
+
+                if (fireDrained) {
+                    lastAudioWriteMs = System.currentTimeMillis()
+                    onOutputRms?.invoke(0f)
+                    onPlaybackDrained?.invoke()
+                    continue
+                }
                 if (!playing.get()) break
+
+                if (fireStarted) {
+                    onPlaybackStarted?.invoke()
+                }
+
                 if (count > 0) {
+                    if (applyFadeIn) {
+                        val f = min(FADE_SAMPLES, count)
+                        for (i in 0 until f) {
+                            chunk[i] *= i.toFloat() / f.toFloat()
+                        }
+                    }
+                    if (applyFadeOut) {
+                        val f = min(FADE_SAMPLES, count)
+                        val start = count - f
+                        for (i in 0 until f) {
+                            chunk[start + i] *= 1f - (i.toFloat() / f.toFloat())
+                        }
+                    }
+                    lastSample = chunk[count - 1]
                     wasSpeaking = true
                     playbackActive.set(true)
+                    lastAudioWriteMs = System.currentTimeMillis()
+
                     var sumSq = 0.0
                     for (i in 0 until count) {
                         val v = chunk[i]
@@ -123,9 +258,11 @@ class AudioPipeline {
                     try {
                         track.write(chunk, 0, count, AudioTrack.WRITE_BLOCKING)
                     } catch (_: Throwable) {}
+                } else if (wasSpeaking && abs(lastSample) > 0.001f) {
+                    lastSample = 0f
                 }
             }
-        }, "lfm3-audio-out").apply { start() }
+        }, "aya-audio-out").apply { start() }
     }
 
     fun enqueueAudio(pcm: FloatArray, sampleRate: Int) {
@@ -135,7 +272,7 @@ class AudioPipeline {
             val space = ringCap - buffered
             val n = min(pcm.size, space)
             for (i in 0 until n) {
-                ringBuf[writePos] = pcm[i]
+                ringBuf[writePos] = sanitizeSample(pcm[i])
                 writePos = (writePos + 1) % ringCap
             }
             buffered += n
@@ -150,11 +287,21 @@ class AudioPipeline {
         }
     }
 
+    /** True while speaker is outputting OR within a brief echo tail so speaker audio doesn't self-interrupt. */
+    fun isEchoGuardActive(): Boolean {
+        if (isPlaybackActive()) return true
+        return (System.currentTimeMillis() - lastAudioWriteMs) < ECHO_TAIL_MS
+    }
+
     fun flushPlayback() {
         synchronized(ringLock) {
             readPos = 0
             writePos = 0
             buffered = 0
+            waitingPrebuffer = prebufferSamples > 0
+            needFadeIn = true
+            replyFinished = false
+            notifiedStarted = false
             playbackActive.set(false)
             ringLock.notifyAll()
         }
@@ -163,6 +310,7 @@ class AudioPipeline {
             audioTrack?.flush()
             audioTrack?.play()
         } catch (_: Throwable) {}
+        lastAudioWriteMs = System.currentTimeMillis()
         onOutputRms?.invoke(0f)
     }
 
@@ -172,10 +320,14 @@ class AudioPipeline {
             readPos = 0
             writePos = 0
             buffered = 0
+            waitingPrebuffer = prebufferSamples > 0
+            needFadeIn = true
+            replyFinished = false
+            notifiedStarted = false
             playbackActive.set(false)
             ringLock.notifyAll()
         }
-        try { playThread?.join(200) } catch (_: Throwable) {}
+        try { playThread?.join(250) } catch (_: Throwable) {}
         playThread = null
         try {
             audioTrack?.stop()
@@ -240,7 +392,7 @@ class AudioPipeline {
                 runCatching { ns?.release() }
                 runCatching { rec.release() }
             }
-        }, "lfm3-audio-in").apply { start() }
+        }, "aya-audio-in").apply { start() }
         return true
     }
 

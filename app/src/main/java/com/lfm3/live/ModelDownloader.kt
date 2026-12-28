@@ -39,8 +39,8 @@ object ModelDownloader {
 
     val FAST_VOICE = ModelBundle(
         id = "audio_q4_0",
-        title = "LFM3-Audio-2B",
-        subtitle = "Fastest offline voice + captions (Q4_0)",
+        title = "Aya Voice (Fast)",
+        subtitle = "Fast offline voice + captions (Q4_0)",
         backbone = DownloadFile(
             url = "https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF/resolve/main/LFM3-Audio-2B-Q4_0.gguf",
             fileName = "LFM3-Audio-2B-Q4_0.gguf",
@@ -55,8 +55,8 @@ object ModelDownloader {
 
     val CRISP_VOICE = ModelBundle(
         id = "audio_q4_k_m",
-        title = "LFM3-Audio-2B Crisp",
-        subtitle = "Higher voice clarity (Q4_K_M + Q8_0 codec)",
+        title = "Aya Voice (Crisp)",
+        subtitle = "Clearest speech, fewer artifacts (Q4_K_M + Q8_0 codec)",
         backbone = DownloadFile(
             url = "https://huggingface.co/LiquidAI/LFM3-Audio-2B-GGUF/resolve/main/LFM3-Audio-2B-Q4_K_M.gguf",
             fileName = "LFM3-Audio-2B-Q4_K_M.gguf",
@@ -71,8 +71,8 @@ object ModelDownloader {
 
     val OMNI_VOICE = ModelBundle(
         id = "omni_q4_0",
-        title = "LFM3-Omni-2B",
-        subtitle = "Voice + vision (Q4_0, non-thinking)",
+        title = "Aya Omni (Voice + Vision)",
+        subtitle = "Multimodal Q4_0 (non-thinking)",
         backbone = DownloadFile(
             url = "https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF/resolve/main/LFM3-Omni-2B-Q4_0.gguf",
             fileName = "LFM3-Omni-2B-Q4_0.gguf",
@@ -87,8 +87,8 @@ object ModelDownloader {
 
     val TEXT_THINK = ModelBundle(
         id = "text_qad_q4_0",
-        title = "LFM3-1.7B Text",
-        subtitle = "Fast text + deep thinking (QAD-Q4_0)",
+        title = "Aya Text (Deep Think)",
+        subtitle = "Fast text + reasoning (1.7B QAD-Q4_0)",
         backbone = DownloadFile(
             url = "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-QAD-Q4_0.gguf",
             fileName = "LFM3-1.7B-QAD-Q4_0.gguf",

@@ -85,6 +85,8 @@ class MainActivity : Activity() {
     private lateinit var tuningContainer: LinearLayout
 
     private var caps = ModelCaps()
+    private var loadedCtx = 0
+    private var loadedKv: KvQuant? = null
     private val liveLoopActive = AtomicBoolean(false)
     private val isGenerating = AtomicBoolean(false)
     private val voiceTurnOpen = AtomicBoolean(false)
@@ -121,6 +123,7 @@ class MainActivity : Activity() {
         wireAudioCallbacks()
 
         engine.vadConfigure(cfg.vadSensitivity, cfg.vadHangoverMs)
+        audio.setPrebufferMs(cfg.replyBufferMs)
         val hw = runCatching { engine.detectHardware() }.getOrDefault("arm64-v8a")
         tvHwInfo.text = "Redmi Turbo 4 Pro • $hw"
 
@@ -455,6 +458,13 @@ class MainActivity : Activity() {
     }
 
     private fun wireAudioCallbacks() {
+        audio.onPlaybackStarted = {
+            ui.post {
+                if (isGenerating.get() || audio.isPlaybackActive()) {
+                    setVisualState(GlassBackgroundView.VisualState.SPEAKING, "SPEAKING")
+                }
+            }
+        }
         audio.onOutputRms = { rms ->
             ui.post {
                 liveOrb.setAudioLevel(rms)
@@ -470,7 +480,7 @@ class MainActivity : Activity() {
                 } else if (!isGenerating.get()) {
                     setVisualState(
                         GlassBackgroundView.VisualState.IDLE,
-                        if (caps.loaded) "TAP TO SPEAK" else "TAP TO SELECT MODEL"
+                        if (caps.loaded) "TAP TO SPEAK" else "READY TO SETUP"
                     )
                 }
             }
@@ -500,6 +510,11 @@ class MainActivity : Activity() {
             val vadState = engine.vadProcess(copy, n, AudioPipeline.CAPTURE_RATE, rmsOut)
             val rms = rmsOut[0]
 
+            // Echo guard: ignore gentle speaker bleed while Aya is talking (tap orb or speak close to barge in)
+            if (audio.isEchoGuardActive() && rms < 0.085f) {
+                return@capture
+            }
+
             if (!isGenerating.get() && !audio.isPlaybackActive()) {
                 ui.post {
                     liveOrb.setAudioLevel(rms)
@@ -515,7 +530,7 @@ class MainActivity : Activity() {
                     }
                 }
                 NativeEngine.VAD_START -> {
-                    // Barge-in! If model is currently speaking/thinking, cancel immediately
+                    // Barge-in! If Aya is currently speaking/thinking, cancel immediately
                     if (isGenerating.get() || audio.isPlaybackActive()) {
                         ui.post { interruptGeneration() }
                     }
@@ -563,6 +578,8 @@ class MainActivity : Activity() {
     private fun commitCurrentVoiceTurn() {
         if (!voiceTurnOpen.getAndSet(false)) return
         isGenerating.set(true)
+        audio.setPrebufferMs(cfg.replyBufferMs)
+        audio.beginReply()
         ui.post {
             clearCaptions()
             setVisualState(GlassBackgroundView.VisualState.THINKING, "THINKING")
@@ -586,6 +603,8 @@ class MainActivity : Activity() {
         hideKeyboard()
         clearCaptions()
         isGenerating.set(true)
+        audio.setPrebufferMs(cfg.replyBufferMs)
+        audio.beginReply()
         setVisualState(
             GlassBackgroundView.VisualState.THINKING,
             if (cfg.appMode == AppMode.DEEP_THINK) "REASONING" else "THINKING"
@@ -596,8 +615,6 @@ class MainActivity : Activity() {
     }
 
     private fun makeStreamListener() = object : NativeEngine.StreamListener {
-        private var switchedToSpeaking = false
-
         override fun onText(utf8Bytes: ByteArray, isThinking: Boolean) {
             val chunk = String(utf8Bytes, Charsets.UTF_8)
             ui.post {
@@ -621,11 +638,8 @@ class MainActivity : Activity() {
         }
 
         override fun onAudio(pcm: FloatArray, sampleRate: Int) {
+            // AudioPipeline prebuffers replyBufferMs (default 500 ms) before firing onPlaybackStarted
             audio.enqueueAudio(pcm, sampleRate)
-            if (!switchedToSpeaking) {
-                switchedToSpeaking = true
-                ui.post { setVisualState(GlassBackgroundView.VisualState.SPEAKING, "SPEAKING") }
-            }
         }
 
         override fun onStats(
@@ -637,6 +651,8 @@ class MainActivity : Activity() {
 
         override fun onDone(cancelled: Boolean, errorUtf8: ByteArray) {
             isGenerating.set(false)
+            // Flush any short reply (< prebufferMs) immediately instead of waiting forever
+            audio.finishReply()
             val err = String(errorUtf8, Charsets.UTF_8)
             ui.post {
                 if (err.isNotEmpty() && !cancelled) {
@@ -656,11 +672,7 @@ class MainActivity : Activity() {
     }
 
     private fun loadModelAsync() {
-        if (cfg.modelPath.isEmpty()) {
-            showSetupPrompt(ModelDownloader.FAST_VOICE)
-            return
-        }
-        if (!File(cfg.modelPath).exists()) {
+        if (cfg.modelPath.isEmpty() || !File(cfg.modelPath).exists()) {
             showSetupPrompt(ModelDownloader.FAST_VOICE)
             return
         }
@@ -669,10 +681,11 @@ class MainActivity : Activity() {
         hideSetupCard()
         loadProgress.visibility = View.VISIBLE
         loadProgress.progress = 2
-        setVisualState(GlassBackgroundView.VisualState.THINKING, "LOADING MODEL")
+        setVisualState(GlassBackgroundView.VisualState.THINKING, "PREPARING AYA")
 
+        val requestedCfg = cfg.copy()
         inferExec.execute {
-            val res = engine.load(cfg, object : NativeEngine.ProgressListener {
+            val res = engine.load(requestedCfg, object : NativeEngine.ProgressListener {
                 override fun onProgress(progress: Float) {
                     ui.post { loadProgress.progress = (progress * 100).toInt().coerceIn(0, 100) }
                 }
@@ -683,10 +696,29 @@ class MainActivity : Activity() {
                 loadProgress.visibility = View.GONE
                 caps = newCaps
                 if (res.startsWith("ERR:")) {
+                    val msg = res.removePrefix("ERR:")
                     setVisualState(GlassBackgroundView.VisualState.IDLE, "LOAD FAILED")
-                    toast(res.removePrefix("ERR:"))
+                    loadedCtx = 0
+                    loadedKv = null
+                    updateBadges()
+                    android.app.AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                        .setTitle("Could not apply context")
+                        .setMessage(msg)
+                        .setPositiveButton("Use Safe 8K + Q4_0") { _, _ ->
+                            cfg.nCtx = 8192
+                            cfg.kvQuant = KvQuant.Q4_0
+                            cfg.nUbatch = 128
+                            cfg.save(this@MainActivity)
+                            loadModelAsync()
+                        }
+                        .setNegativeButton("Close", null)
+                        .show()
                 } else {
                     if (res.startsWith("WARN:")) toast(res.removePrefix("WARN:"))
+                    loadedCtx = caps.nCtx
+                    loadedKv = requestedCfg.kvQuant
+                    cfg.nCtx = caps.nCtx
+                    cfg.save(this@MainActivity)
                     updateBadges()
                     refreshTelemetry(0f, 0f, engine.getRssMb(), 0, caps.nCtx)
                     // Default to Live Voice when audio mmproj is loaded, else Fast Text
@@ -710,21 +742,26 @@ class MainActivity : Activity() {
 
     private fun updateBadges() {
         if (caps.loaded) {
-            val name = File(cfg.modelPath).name.removeSuffix(".gguf")
-                .replace("LFM3-", "", ignoreCase = true)
-            tvModelName.text = name
+            tvModelName.text = "Aya"
             statusDot.background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(getColor(if (caps.hasAudioOut) R.color.accent_green else R.color.accent_cyan))
             }
         } else {
-            tvModelName.text = "Select LFM3 Model"
+            tvModelName.text = "Aya"
             statusDot.background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(getColor(R.color.text_muted))
             }
         }
-        tvKvBadge.text = "${cfg.kvQuant.label}•${cfg.nCtx / 1024}K"
+        val activeKv = loadedKv ?: cfg.kvQuant
+        val activeCtx = if (loadedCtx > 0) loadedCtx else cfg.nCtx
+        val dirty = caps.loaded && (cfg.nCtx != loadedCtx || cfg.kvQuant != loadedKv)
+        tvKvBadge.text = if (dirty) {
+            "${cfg.kvQuant.label}•${cfg.nCtx / 1024}K*"
+        } else {
+            "${activeKv.label}•${activeCtx / 1024}K"
+        }
     }
 
     private fun refreshTelemetry(tokS: Float, ttfaMs: Float, rssMb: Float, nPast: Int, nCtx: Int) {
@@ -753,7 +790,7 @@ class MainActivity : Activity() {
     private fun showSetupPrompt(bundle: ModelBundle) {
         activeDownloadBundle = bundle
         setupCard.visibility = View.VISIBLE
-        tvSetupTitle.text = "Download model?"
+        tvSetupTitle.text = "Download Aya?"
         tvSetupSub.text = "${bundle.title} • ${bundle.sizeLabel} • Offline voice AI"
         btnOneTapDownload.visibility = View.VISIBLE
         btnOneTapDownload.text = "Download"
@@ -996,11 +1033,12 @@ class MainActivity : Activity() {
                 val chip = TextView(this).apply {
                     text = label
                     gravity = Gravity.CENTER
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    maxLines = 1
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
                     setTextColor(getColor(if (active) R.color.text_primary else R.color.text_secondary))
                     setTypeface(null, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
                     setBackgroundResource(if (active) R.drawable.glass_pill_active_bg else R.drawable.glass_pill_bg)
-                    setPadding(dp(8), dp(9), dp(8), dp(9))
+                    setPadding(dp(5), dp(9), dp(5), dp(9))
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                         if (idx > 0) marginStart = dp(6)
                     }
@@ -1039,6 +1077,15 @@ class MainActivity : Activity() {
             cfg.save(this)
             updateBadges()
         }
+        if (caps.loaded && (cfg.nCtx != loadedCtx || cfg.kvQuant != loadedKv)) {
+            val hint = TextView(this).apply {
+                text = "Tap Apply & Load below to resize context (${cfg.kvQuant.label} • ${cfg.nCtx / 1024}K)"
+                setTextColor(getColor(R.color.accent_cyan))
+                textSize = 11f
+                setPadding(dp(4), dp(5), dp(4), dp(2))
+            }
+            tuningContainer.addView(hint)
+        }
 
         // Threading
         addSection("DECODE THREADS (PINNED TO X4 + A720)")
@@ -1056,6 +1103,17 @@ class MainActivity : Activity() {
             "mmap: ${if (cfg.useMmap) "ON" else "OFF"}" to cfg.useMmap
         )) { idx ->
             if (idx == 0) cfg.pinCores = !cfg.pinCores else cfg.useMmap = !cfg.useMmap
+            cfg.save(this)
+        }
+
+        // Smooth voice playback buffer (prevents screeches/holes & adds natural thinking pause)
+        addSection("REPLY BUFFER (SMOOTHER VOICE)")
+        addChipRow(EngineConfig.REPLY_BUFFERS_MS.map { ms ->
+            val lbl = if (ms == 1000) "1.0s" else "${ms}ms"
+            lbl to (cfg.replyBufferMs == ms)
+        }) { idx ->
+            cfg.replyBufferMs = EngineConfig.REPLY_BUFFERS_MS[idx]
+            audio.setPrebufferMs(cfg.replyBufferMs)
             cfg.save(this)
         }
 

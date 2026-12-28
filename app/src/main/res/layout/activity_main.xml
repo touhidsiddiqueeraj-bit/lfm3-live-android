@@ -57,7 +57,7 @@
                     android:layout_weight="1"
                     android:ellipsize="end"
                     android:maxLines="1"
-                    android:text="Select LFM3 Model"
+                    android:text="Aya"
                     android:textColor="@color/text_primary"
                     android:textSize="13sp"
                     android:textStyle="bold" />
@@ -162,7 +162,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
                 android:gravity="center"
-                android:text="LFM3-Audio-2B • 1.23 GB • Offline voice AI"
+                android:text="Aya • 1.23 GB • Offline voice AI"
                 android:textColor="@color/text_secondary"
                 android:textSize="12.5sp" />
 

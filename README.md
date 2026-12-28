@@ -1,12 +1,12 @@
-# LFM3 Live — Offline Real-Time Voice AI for Android
+# Aya — Offline Voice AI Assistant for Android
 
 [![Build & Release Android APK](https://github.com/touhidsiddiqueeraj-bit/lfm3-live-android/actions/workflows/build-apk.yml/badge.svg)](https://github.com/touhidsiddiqueeraj-bit/lfm3-live-android/actions/workflows/build-apk.yml)
 [![Latest Release](https://img.shields.io/github/v/release/touhidsiddiqueeraj-bit/lfm3-live-android)](https://github.com/touhidsiddiqueeraj-bit/lfm3-live-android/releases/latest)
 [![Platform](https://img.shields.io/badge/Android-12%2B%20(arm64--v8a)-38BDF8)](https://github.com/touhidsiddiqueeraj-bit/lfm3-live-android/releases)
 
-**LFM3 Live** is a lightweight, fully offline **real-time voice-to-voice AI assistant harness** for Android, built around **Liquid AI's LFM3** model family (`LFM3-Audio-2B`, `LFM3-Omni-2B`, and `LFM3-1.7B`).
+**Aya** is a lightweight, fully offline **voice-to-voice AI assistant** for Android powered by **Liquid AI's LFM3** model family (`LFM3-Audio-2B`, `LFM3-Omni-2B`, and `LFM3-1.7B`).
 
-Think **Gemini Live** — you talk naturally, it listens continuously, starts processing while you're still speaking, and talks back with live captions — **100% locally on your phone with zero internet, zero cloud APIs, and zero subscriptions.**
+Think **Gemini Live** — you talk naturally, Aya takes a natural **0.5-second thinking pause** (smooth jitter buffer so her voice flows without holes or screeches!), and talks back with live captions — **100% locally on your phone with zero internet, zero cloud APIs, and zero subscriptions.**
 
 Tuned specifically for the **Redmi Turbo 4 Pro** (**Snapdragon 8s Gen 4 / SM8735**, 12/16 GB LPDDR5X, Android 15 / HyperOS 2.0), and works on other modern `arm64-v8a` Android 12+ phones with ARMv8.6+ SIMD (`dotprod`, `i8mm`, `fp16`, `bf16`).
 
@@ -15,21 +15,22 @@ Tuned specifically for the **Redmi Turbo 4 Pro** (**Snapdragon 8s Gen 4 / SM8735
 ## Download (No Coding Needed)
 
 1. Go to the **[Releases page](https://github.com/touhidsiddiqueeraj-bit/lfm3-live-android/releases/latest)**.
-2. Download **`LFM3-Live-RedmiTurbo4Pro-arm64.apk`** (only **~7.9 MB** — AI model weights are downloaded separately from Hugging Face).
-3. Tap the APK on your phone to install (allow *"Install unknown apps"* if Android asks).
+2. Download **`Aya-RedmiTurbo4Pro-arm64.apk`** (~7.9 MB — AI model weights download automatically inside the app).
+3. Tap the APK on your phone to install *(updating from earlier `LFM3 Live` versions keeps your already-downloaded model intact!)*.
 
 ---
 
 ## Quick Start (One Tap — No Manual Setup!)
 
-1. **Install** **`LFM3-Live-RedmiTurbo4Pro-arm64.apk`** from the [Releases page](https://github.com/touhidsiddiqueeraj-bit/lfm3-live-android/releases/latest).
-2. **Open LFM3 Live** → you'll see a single card: **"Download model?"** (`LFM3-Audio-2B • 1.23 GB • Offline voice AI`).
-3. **Tap `Download`** → it downloads automatically from Hugging Face into app-private storage (no file manager, no All-Files permission, resumable if Wi-Fi drops!), loads itself into RAM, and asks for mic access once.
-4. **Tap the glowing orb and start talking.** That's it!
+1. **Open Aya** → you'll see a single card: **"Download Aya?"** (`Aya Voice (Fast) • 1.23 GB • Offline voice AI`).
+2. **Tap `Download`** → it downloads automatically from Hugging Face into app-private storage (no file manager, no All-Files permission, resumable if Wi-Fi drops!), loads itself into RAM, and asks for mic access once.
+3. **Tap the glowing orb and start talking.** That's it!
 
-> **Live mode** turns **thinking OFF** automatically for the lowest latency. Speak while the AI is talking (or tap the orb) to **interrupt / barge in** instantly.
+> **Smooth 0.5 s voice buffer (default):** Aya intentionally queues **500 ms** of audio before speaking (adjustable `250ms` / `500ms` / `750ms` / `1.0s` in Settings) — giving a natural human pause, eliminating holes between interleaved text/audio chunks, and pairing with a soft-limiter + 8 ms micro-fades to prevent clicks and screeches.
 >
-> **Mode switcher:** **Live** (real-time voice+captions, thinking OFF) · **Text** (fast typed chat, thinking OFF) · **Think** (typed `<think>` reasoning trace on `LFM3-Audio-2B` / `LFM3-1.7B`; automatically disabled on non-reasoning `LFM3-Omni-2B`).
+> **Full 32K context with Q4 KV cache:** Pick the **`32K Q4`** preset (or **`Q4_0`** KV + **`32K`**) and tap **`Apply & Load`** — Aya resizes the context window **in place** without reloading model weights from disk, auto-clamping `n_ubatch` to `128` for compact memory usage.
+>
+> **Mode switcher:** **Live** (voice+captions, thinking OFF) · **Text** (fast typed chat, thinking OFF) · **Think** (typed `<think>` reasoning trace on `LFM3-Audio-2B` / `LFM3-1.7B`; automatically disabled on non-reasoning `LFM3-Omni-2B`).
 
 ### Optional: Other Models (One-Tap in Settings or Manual Download)
 Inside **Settings → One-Tap Download**, you can also switch to any of these verified Hugging Face bundles (or place `.gguf` files manually in `/sdcard/Download/` or `/sdcard/Models/`):

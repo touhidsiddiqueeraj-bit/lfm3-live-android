@@ -57,11 +57,29 @@ std::string to_lower(std::string s) {
     return s;
 }
 
+std::mutex  g_err_mutex;
+std::string g_last_llama_err;
+
+void clear_last_llama_err() {
+    std::lock_guard<std::mutex> lk(g_err_mutex);
+    g_last_llama_err.clear();
+}
+
+std::string get_last_llama_err() {
+    std::lock_guard<std::mutex> lk(g_err_mutex);
+    return g_last_llama_err;
+}
+
 void ggml_android_log(enum ggml_log_level level, const char * text, void * /*user_data*/) {
     if (!text) return;
     int prio = ANDROID_LOG_DEBUG;
-    if (level == GGML_LOG_LEVEL_ERROR) prio = ANDROID_LOG_ERROR;
-    else if (level == GGML_LOG_LEVEL_WARN) prio = ANDROID_LOG_WARN;
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        prio = ANDROID_LOG_ERROR;
+        std::lock_guard<std::mutex> lk(g_err_mutex);
+        std::string s(text);
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+        if (!s.empty()) g_last_llama_err = s;
+    } else if (level == GGML_LOG_LEVEL_WARN) prio = ANDROID_LOG_WARN;
     else if (level == GGML_LOG_LEVEL_INFO) prio = ANDROID_LOG_INFO;
     else return; // silence spammy DEBUG logs for speed
     __android_log_write(prio, "llama.cpp", text);
@@ -146,7 +164,7 @@ std::string build_system_prompt(const TurnParams & p, const ModelCapabilities & 
             out += "\n" + p.system_prompt;
         }
     } else {
-        out = p.system_prompt.empty() ? "You are a helpful, concise assistant." : p.system_prompt;
+        out = p.system_prompt.empty() ? "You are Aya, a warm, natural, and concise voice assistant." : p.system_prompt;
     }
     return out;
 }
@@ -744,67 +762,155 @@ Lfm3Engine::~Lfm3Engine() {
 
 bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::function<void(float)> & progress_cb) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    unload();
+    clear_last_llama_err();
 
     if (cfg.model_path.empty()) {
         err = "Model path is empty";
         return false;
     }
 
-    impl_->cfg = cfg;
+    const bool reuse_weights =
+        impl_->model != nullptr &&
+        impl_->cfg.model_path == cfg.model_path &&
+        impl_->cfg.mmproj_path == cfg.mmproj_path &&
+        impl_->cfg.use_mmap == cfg.use_mmap;
+
+    if (!reuse_weights) {
+        unload();
+    } else {
+        // Fast path: keep model + mmproj in RAM and only rebuild context + threadpools + gen pipeline!
+        impl_->loaded.store(false);
+        impl_->cancel_requested.store(true);
+        impl_->stream.reset();
+        impl_->gen.ctx.reset();
+        impl_->resampler.reset();
+        if (impl_->lctx) {
+            llama_detach_threadpool(impl_->lctx);
+            llama_free(impl_->lctx);
+            impl_->lctx = nullptr;
+        }
+        if (impl_->pool_decode) {
+            ggml_threadpool_free(impl_->pool_decode);
+            impl_->pool_decode = nullptr;
+        }
+        if (impl_->pool_batch) {
+            ggml_threadpool_free(impl_->pool_batch);
+            impl_->pool_batch = nullptr;
+        }
+    }
+
+    LoadConfig effective = cfg;
+    // Quantized K/V caches (Q4_0 / Q8_0) strictly require Flash Attention in llama.cpp.
+    if (effective.kv_type != KvCacheType::F16) {
+        effective.flash_attn = true;
+    }
+    // Clamp ubatch at >=16K context so Flash Attention scratch memory stays compact on mobile RAM.
+    if (effective.n_ctx >= 16384 && effective.n_ubatch > 128) {
+        effective.n_ubatch = 128;
+    }
+    effective.n_ctx = std::max(512, effective.n_ctx);
+    effective.n_batch = std::max(64, std::min(effective.n_batch, effective.n_ctx));
+    effective.n_ubatch = std::max(64, std::min(effective.n_ubatch, effective.n_batch));
+
+    impl_->cfg = effective;
     impl_->cancel_requested.store(false);
 
-    ALOGI("Loading LFM3 model: %s (mmproj: %s) ctx=%d kv=%d t=%d/%d cpu=[%s]",
-          cfg.model_path.c_str(), cfg.mmproj_path.c_str(),
-          cfg.n_ctx, (int) cfg.kv_type, cfg.n_threads, cfg.n_threads_batch,
+    ALOGI("Loading Aya/LFM3 model (reuse=%d): %s (mmproj: %s) ctx=%d batch=%d/%d kv=%d fa=%d t=%d/%d cpu=[%s]",
+          reuse_weights ? 1 : 0,
+          effective.model_path.c_str(), effective.mmproj_path.c_str(),
+          effective.n_ctx, effective.n_batch, effective.n_ubatch,
+          (int) effective.kv_type, effective.flash_attn ? 1 : 0,
+          effective.n_threads, effective.n_threads_batch,
           impl_->topo.summary.c_str());
 
     // 1. Load backbone model with mmap + extra_bufts (enables KleidiAI Q4_0 repacking!)
-    llama_model_params mparams = llama_model_default_params();
-    mparams.n_gpu_layers    = 0;
-    mparams.load_mode       = cfg.use_mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
-    mparams.use_extra_bufts = true;
-    mparams.check_tensors   = false;
+    if (!reuse_weights) {
+        llama_model_params mparams = llama_model_default_params();
+        mparams.n_gpu_layers    = 0;
+        mparams.load_mode       = effective.use_mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
+        mparams.use_extra_bufts = true;
+        mparams.check_tensors   = false;
 
-    LoadProgressState prog_model{ progress_cb, 0.0f, cfg.mmproj_path.empty() ? 0.90f : 0.65f };
-    mparams.progress_callback = llama_progress_trampoline;
-    mparams.progress_callback_user_data = &prog_model;
+        LoadProgressState prog_model{ progress_cb, 0.0f, effective.mmproj_path.empty() ? 0.90f : 0.65f };
+        mparams.progress_callback = llama_progress_trampoline;
+        mparams.progress_callback_user_data = &prog_model;
 
-    impl_->model = llama_model_load_from_file(cfg.model_path.c_str(), mparams);
-    if (!impl_->model) {
-        err = "Failed to load backbone GGUF. Verify it is an LFM3 model and llama.cpp compatible.";
-        return false;
+        impl_->model = llama_model_load_from_file(effective.model_path.c_str(), mparams);
+        if (!impl_->model) {
+            std::string detail = get_last_llama_err();
+            err = "Failed to load model GGUF." + (detail.empty() ? "" : " " + detail);
+            return false;
+        }
+        impl_->vocab = llama_model_get_vocab(impl_->model);
+    } else if (progress_cb) {
+        progress_cb(0.55f);
     }
-    impl_->vocab = llama_model_get_vocab(impl_->model);
+
+    // Clamp context to model's trained maximum only if model reports a valid smaller limit
+    const int32_t n_ctx_train = llama_model_n_ctx_train(impl_->model);
+    std::string ctx_note;
+    if (n_ctx_train >= 512 && effective.n_ctx > n_ctx_train) {
+        ctx_note = "Context clamped to model max (" + std::to_string(n_ctx_train) + " tokens).";
+        effective.n_ctx = n_ctx_train;
+        impl_->cfg.n_ctx = effective.n_ctx;
+    }
 
     // 2. Create inference context with quantized KV cache + Flash Attention
-    llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx           = (uint32_t) std::max(512, cfg.n_ctx);
-    cparams.n_batch         = (uint32_t) std::max(64, cfg.n_batch);
-    cparams.n_ubatch        = (uint32_t) std::max(64, std::min(cfg.n_ubatch, cfg.n_batch));
-    cparams.n_seq_max       = 1;
-    cparams.n_threads       = std::max(1, cfg.n_threads);
-    cparams.n_threads_batch = std::max(1, cfg.n_threads_batch);
-    cparams.flash_attn_type = cfg.flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_AUTO;
-    cparams.type_k          = map_kv_type(cfg.kv_type);
-    cparams.type_v          = map_kv_type(cfg.kv_type);
-    cparams.embeddings      = true;
-    cparams.offload_kqv     = false;
-    cparams.no_perf         = true;
-    cparams.abort_callback  = abort_trampoline;
-    cparams.abort_callback_data = &impl_->cancel_requested;
+    auto make_cparams = [&](int32_t ubatch_override) {
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = (uint32_t) effective.n_ctx;
+        cparams.n_batch         = (uint32_t) effective.n_batch;
+        cparams.n_ubatch        = (uint32_t) std::max(64, std::min(ubatch_override, effective.n_batch));
+        cparams.n_seq_max       = 1;
+        cparams.n_threads       = std::max(1, effective.n_threads);
+        cparams.n_threads_batch = std::max(1, effective.n_threads_batch);
+        cparams.flash_attn_type = effective.flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_AUTO;
+        cparams.type_k          = map_kv_type(effective.kv_type);
+        cparams.type_v          = map_kv_type(effective.kv_type);
+        cparams.embeddings      = true;
+        cparams.offload_kqv     = false;
+        cparams.kv_unified      = true;
+        cparams.no_perf         = true;
+        cparams.abort_callback  = abort_trampoline;
+        cparams.abort_callback_data = &impl_->cancel_requested;
+        return cparams;
+    };
 
+    llama_context_params cparams = make_cparams(effective.n_ubatch);
     impl_->lctx = llama_init_from_model(impl_->model, cparams);
+    if (!impl_->lctx && effective.n_ubatch > 128) {
+        ALOGW("llama_init_from_model failed at ubatch=%d, retrying ubatch=128", effective.n_ubatch);
+        clear_last_llama_err();
+        effective.n_ubatch = 128;
+        impl_->cfg.n_ubatch = 128;
+        cparams = make_cparams(128);
+        impl_->lctx = llama_init_from_model(impl_->model, cparams);
+    }
+    if (!impl_->lctx && effective.n_ubatch > 64) {
+        ALOGW("llama_init_from_model failed at ubatch=128, retrying ubatch=64");
+        clear_last_llama_err();
+        effective.n_ubatch = 64;
+        impl_->cfg.n_ubatch = 64;
+        cparams = make_cparams(64);
+        impl_->lctx = llama_init_from_model(impl_->model, cparams);
+    }
     if (!impl_->lctx) {
-        err = "Failed to create llama_context (try smaller context or Q4_0 KV cache).";
-        llama_model_free(impl_->model);
-        impl_->model = nullptr;
+        std::string detail = get_last_llama_err();
+        err = "Failed to allocate " + std::to_string(effective.n_ctx) + " context with " +
+              std::string(effective.kv_type == KvCacheType::Q4_0 ? "Q4_0" :
+                          effective.kv_type == KvCacheType::Q8_0 ? "Q8_0" : "F16") + " KV." +
+              (detail.empty() ? " Try Q4_0 KV cache or smaller context." : " (" + detail + ")");
+        if (!reuse_weights) {
+            llama_model_free(impl_->model);
+            impl_->model = nullptr;
+            impl_->vocab = nullptr;
+        }
         return false;
     }
 
     // 3. Attach pinned big-core threadpools tuned for Redmi Turbo 4 Pro (SM8735)
-    auto p_dec = impl_->topo.make_pool_params(cfg.n_threads, cfg.poll_level, cfg.pin_cores);
-    auto p_bat = impl_->topo.make_pool_params(cfg.n_threads_batch, cfg.poll_level, cfg.pin_cores);
+    auto p_dec = impl_->topo.make_pool_params(effective.n_threads, effective.poll_level, effective.pin_cores);
+    auto p_bat = impl_->topo.make_pool_params(effective.n_threads_batch, effective.poll_level, effective.pin_cores);
     impl_->pool_decode = ggml_threadpool_new(&p_dec);
     impl_->pool_batch  = ggml_threadpool_new(&p_bat);
     if (impl_->pool_decode && impl_->pool_batch) {
@@ -812,21 +918,23 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
     }
 
     // 4. Load multimodal projector + LiquidCodec decoder (mmproj-*.gguf)
-    if (!cfg.mmproj_path.empty()) {
-        mtmd_context_params mtp = mtmd_context_params_default();
-        mtp.use_gpu          = false;
-        mtp.n_threads        = std::max(1, cfg.n_threads_batch);
-        mtp.print_timings    = false;
-        mtp.warmup           = false;
-        mtp.flash_attn_type  = cparams.flash_attn_type;
-        LoadProgressState prog_mm{ progress_cb, 0.65f, 0.30f };
-        mtp.progress_callback = llama_progress_trampoline;
-        mtp.progress_callback_user_data = &prog_mm;
+    if (!effective.mmproj_path.empty()) {
+        if (!reuse_weights || !impl_->mctx) {
+            mtmd_context_params mtp = mtmd_context_params_default();
+            mtp.use_gpu          = false;
+            mtp.n_threads        = std::max(1, effective.n_threads_batch);
+            mtp.print_timings    = false;
+            mtp.warmup           = false;
+            mtp.flash_attn_type  = cparams.flash_attn_type;
+            LoadProgressState prog_mm{ progress_cb, 0.65f, 0.30f };
+            mtp.progress_callback = llama_progress_trampoline;
+            mtp.progress_callback_user_data = &prog_mm;
 
-        impl_->mctx = mtmd_init_from_file(cfg.mmproj_path.c_str(), impl_->model, mtp);
+            impl_->mctx = mtmd_init_from_file(effective.mmproj_path.c_str(), impl_->model, mtp);
+        }
         if (!impl_->mctx) {
             ALOGW("mmproj failed to load; continuing in text-only mode");
-            err = "Warning: mmproj failed to load (" + cfg.mmproj_path + "). Check matching quant/model.";
+            err = "Warning: mmproj failed to load (" + effective.mmproj_path + "). Check matching quant/model.";
         } else {
             auto ginfo = mtmd_gen_audio_get_info(impl_->mctx);
             if (ginfo.type != MTMD_GEN_AUDIO_TYPE_NONE) {
@@ -834,12 +942,16 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
             }
         }
     }
+    if (!ctx_note.empty() && err.empty()) {
+        err = ctx_note;
+    }
 
-    // 5. Inspect capabilities
+    // 5. Inspect capabilities & sync actual padded n_ctx
     ModelCapabilities caps;
     caps.loaded = true;
     caps.n_ctx = (int32_t) llama_n_ctx(impl_->lctx);
-    caps.n_ctx_train = llama_model_n_ctx_train(impl_->model);
+    impl_->cfg.n_ctx = caps.n_ctx;
+    caps.n_ctx_train = n_ctx_train;
 
     char desc_buf[256] = {};
     llama_model_desc(impl_->model, desc_buf, sizeof(desc_buf));
@@ -847,7 +959,7 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
     caps.cpu_info   = impl_->topo.summary;
     caps.simd_info  = CpuTopology::cpu_features_summary();
 
-    std::string lower_path = to_lower(cfg.model_path);
+    std::string lower_path = to_lower(effective.model_path);
     caps.is_omni = (lower_path.find("omni") != std::string::npos);
 
     const char * tmpl = llama_model_chat_template(impl_->model, nullptr);
@@ -871,8 +983,9 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
     impl_->loaded.store(true);
 
     if (progress_cb) progress_cb(1.0f);
-    ALOGI("Loaded OK: desc=%s audio_in=%d(%dHz) audio_out=%d(%dHz) think=%d omni=%d rss=%.1fMB simd=[%s]",
-          caps.model_desc.c_str(), caps.has_audio_in, caps.audio_in_rate,
+    ALOGI("Loaded OK: desc=%s ctx=%d/%d ubatch=%d kv=%d audio_in=%d(%dHz) audio_out=%d(%dHz) think=%d omni=%d rss=%.1fMB simd=[%s]",
+          caps.model_desc.c_str(), caps.n_ctx, caps.n_ctx_train, effective.n_ubatch, (int) effective.kv_type,
+          caps.has_audio_in, caps.audio_in_rate,
           caps.has_audio_out, caps.audio_out_rate, caps.supports_thinking,
           caps.is_omni, CpuTopology::get_rss_mb(), caps.simd_info.c_str());
     return true;

@@ -10,7 +10,7 @@ enum class AppMode(val id: Int, val label: String) {
 }
 
 enum class KvQuant(val id: Int, val label: String, val hint: String) {
-    Q4_0(0, "Q4_0", "Q4M min RAM"),
+    Q4_0(0, "Q4_0", "32K / Low RAM"),
     Q8_0(1, "Q8_0", "Balanced"),
     F16(2, "F16", "Exact")
 }
@@ -28,7 +28,8 @@ enum class HardwarePreset(
 ) {
     // Tuned for Redmi Turbo 4 Pro (SM8735: 1x X4@3.21 + 3x A720@3.01 + 2x A720@2.80 + 2x A720@2.01)
     TURBO_VOICE("turbo", "Turbo Voice", 4, 6, 512, 256, KvQuant.Q8_0, 8192, 50),
-    MAX_SPEED("max", "Max Speed", 6, 8, 512, 512, KvQuant.Q4_0, 4096, 80),
+    MAX_SPEED("max", "Max Speed", 6, 8, 512, 256, KvQuant.Q4_0, 4096, 80),
+    FULL_CTX_LOW_RAM("ctx32k", "32K Q4", 4, 6, 512, 128, KvQuant.Q4_0, 32768, 50),
     COOL_BATTERY("cool", "Cool", 3, 4, 256, 128, KvQuant.Q4_0, 4096, 15)
 }
 
@@ -49,9 +50,10 @@ data class EngineConfig(
     var handsFreeVad: Boolean = true,
     var vadSensitivity: Float = 0.55f,
     var vadHangoverMs: Int = 750,
+    var replyBufferMs: Int = 500, // natural 0.5s prebuffer prevents holes & screeches!
     var voice: String = "female",
     var language: String = "American English",
-    var systemPrompt: String = "Keep spoken answers natural, concise, and direct.",
+    var systemPrompt: String = DEFAULT_SYSTEM_PROMPT,
     var maxTokens: Int = 512,
     var textTemp: Float = 0.0f,
     var audioTemp: Float = -1.0f, // -1 uses GGUF recommended default
@@ -88,6 +90,7 @@ data class EngineConfig(
             putBoolean("handsFreeVad", handsFreeVad)
             putFloat("vadSensitivity", vadSensitivity)
             putInt("vadHangoverMs", vadHangoverMs)
+            putInt("replyBufferMs", replyBufferMs)
             putString("voice", voice)
             putString("language", language)
             putString("systemPrompt", systemPrompt)
@@ -100,6 +103,9 @@ data class EngineConfig(
     }
 
     companion object {
+        const val DEFAULT_SYSTEM_PROMPT = "You are Aya, a warm, natural, and concise voice assistant."
+        private const val OLD_DEFAULT_PROMPT = "Keep spoken answers natural, concise, and direct."
+
         val SPEECH_LANGUAGES = arrayOf(
             "American English", "British English", "Arabic", "Chinese",
             "Danish", "Dutch", "Finnish", "French", "German", "Greek",
@@ -108,6 +114,7 @@ data class EngineConfig(
         )
 
         val CONTEXT_SIZES = intArrayOf(2048, 4096, 8192, 16384, 32768)
+        val REPLY_BUFFERS_MS = intArrayOf(250, 500, 750, 1000)
 
         private fun prefs(ctx: Context): SharedPreferences =
             ctx.getSharedPreferences("lfm3_live_cfg", Context.MODE_PRIVATE)
@@ -116,6 +123,8 @@ data class EngineConfig(
             val sp = prefs(ctx)
             val kvId = sp.getInt("kvQuant", KvQuant.Q8_0.id)
             val modeId = sp.getInt("appMode", AppMode.LIVE_VOICE.id)
+            val savedPrompt = sp.getString("systemPrompt", DEFAULT_SYSTEM_PROMPT) ?: DEFAULT_SYSTEM_PROMPT
+            val upgradedPrompt = if (savedPrompt == OLD_DEFAULT_PROMPT) DEFAULT_SYSTEM_PROMPT else savedPrompt
             return EngineConfig(
                 modelPath = sp.getString("modelPath", "") ?: "",
                 mmprojPath = sp.getString("mmprojPath", "") ?: "",
@@ -125,7 +134,7 @@ data class EngineConfig(
                 nThreads = sp.getInt("nThreads", 4),
                 nThreadsBatch = sp.getInt("nThreadsBatch", 6),
                 kvQuant = KvQuant.values().firstOrNull { it.id == kvId } ?: KvQuant.Q8_0,
-                flashAttn = sp.getBoolean("flashAttn", true),
+                flashAttn = true, // Always required for quantized Q4_0 / Q8_0 KV cache
                 useMmap = sp.getBoolean("useMmap", true),
                 pinCores = sp.getBoolean("pinCores", true),
                 pollLevel = sp.getInt("pollLevel", 50),
@@ -133,10 +142,10 @@ data class EngineConfig(
                 handsFreeVad = sp.getBoolean("handsFreeVad", true),
                 vadSensitivity = sp.getFloat("vadSensitivity", 0.55f),
                 vadHangoverMs = sp.getInt("vadHangoverMs", 750),
+                replyBufferMs = sp.getInt("replyBufferMs", 500),
                 voice = sp.getString("voice", "female") ?: "female",
                 language = sp.getString("language", "American English") ?: "American English",
-                systemPrompt = sp.getString("systemPrompt", "Keep spoken answers natural, concise, and direct.")
-                    ?: "Keep spoken answers natural, concise, and direct.",
+                systemPrompt = upgradedPrompt,
                 maxTokens = sp.getInt("maxTokens", 512),
                 textTemp = sp.getFloat("textTemp", 0.0f),
                 audioTemp = sp.getFloat("audioTemp", -1.0f),
