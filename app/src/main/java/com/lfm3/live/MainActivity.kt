@@ -141,18 +141,6 @@ class MainActivity : Activity() {
         setContentView(R.layout.activity_main)
 
         cfg = EngineConfig.load(this)
-        // Crash-guard: if a previous Vulkan compat mode crashed during init, reset it to Default automatically.
-        var recoveredFromCompatCrash = false
-        if (EngineConfig.isVkInitPending(this)) {
-            EngineConfig.markVkInitPending(this, false)
-            if (cfg.vkCompatMode != 0) {
-                cfg.vkCompatMode = 0
-                EngineConfig.commitVkCompatMode(this, 0)
-                recoveredFromCompatCrash = true
-            }
-        }
-        // Must be applied before any llama_backend_init() / Vulkan driver initialization call.
-        runCatching { engine.setVulkanCompatMode(cfg.vkCompatMode) }
         cameraHelper = CameraHelper(this).apply {
             onError = { msg -> ui.post { toast(msg) } }
         }
@@ -174,12 +162,10 @@ class MainActivity : Activity() {
             if (cfg.useGpu) {
                 cfg.useGpu = false
                 cfg.nGpuLayers = 0
+                cfg.offloadKqv = false
                 cfg.save(this)
                 recoveredFromGpuCrash = true
             }
-        }
-        if (recoveredFromCompatCrash) {
-            ui.post { toast("Previous Vulkan compat mode crashed — reset to Default") }
         }
 
         val deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Device"
@@ -198,25 +184,17 @@ class MainActivity : Activity() {
                 toast("Previous GPU launch didn't finish — switched to CPU")
             }
 
-            // Probe CPU & Vulkan GPU strictly off the Main UI thread
+            // Probe CPU & Vulkan GPU strictly off the Main UI thread, then auto-load with the right defaults
             inferExec.execute {
-                if (cfg.vkCompatMode != 0) {
-                    EngineConfig.markVkInitPending(this@MainActivity, true)
-                }
-                val hw: String
-                val gpu: String
-                try {
-                    hw = runCatching { engine.detectHardware() }.getOrDefault("arm64-v8a")
-                    gpu = runCatching { engine.detectGpu() }.getOrDefault("")
-                } finally {
-                    if (cfg.vkCompatMode != 0) {
-                        EngineConfig.markVkInitPending(this@MainActivity, false)
-                    }
-                }
+                val hw = runCatching { engine.detectHardware() }.getOrDefault("arm64-v8a")
+                val gpu = runCatching { engine.detectGpu() }.getOrDefault("")
                 val rss = runCatching { engine.getRssMb() }.getOrDefault(0f)
                 ui.post {
                     detectedGpu = gpu
                     tvHwInfo.text = "$deviceName • $hw"
+                    if (EngineConfig.isAdrenoGpu(gpu)) {
+                        EngineConfig.applyAdrenoDefaultOnceIfNeeded(this@MainActivity, cfg)
+                    }
                     updateBadges()
                     if (!isLoading.get() && !caps.loaded) {
                         refreshTelemetry(0f, 0f, rss, 0, cfg.nCtx)
@@ -224,34 +202,37 @@ class MainActivity : Activity() {
                     if (sheetOverlay.visibility == View.VISIBLE) {
                         buildTuningControls()
                     }
+                    startStartupModelLoad()
                 }
             }
+        }
+    }
 
-            // Zero-setup startup: auto-load saved or discovered model, otherwise show single Download button!
-            when {
-                cfg.modelPath.isNotEmpty() && File(cfg.modelPath).exists() -> {
-                    hideSetupCard()
-                    loadModelAsync()
-                }
-                ModelDownloader.isInstalled(this, ModelDownloader.FAST_VOICE) -> {
-                    val dir = ModelDownloader.modelsDir(this)
-                    cfg.modelPath = File(dir, ModelDownloader.FAST_VOICE.backbone.fileName).absolutePath
-                    cfg.mmprojPath = ModelDownloader.FAST_VOICE.mmproj?.let { File(dir, it.fileName).absolutePath } ?: ""
+    private fun startStartupModelLoad() {
+        // Zero-setup startup: auto-load saved or discovered model, otherwise show single Download button!
+        when {
+            cfg.modelPath.isNotEmpty() && File(cfg.modelPath).exists() -> {
+                hideSetupCard()
+                loadModelAsync()
+            }
+            ModelDownloader.isInstalled(this, ModelDownloader.FAST_VOICE) -> {
+                val dir = ModelDownloader.modelsDir(this)
+                cfg.modelPath = File(dir, ModelDownloader.FAST_VOICE.backbone.fileName).absolutePath
+                cfg.mmprojPath = ModelDownloader.FAST_VOICE.mmproj?.let { File(dir, it.fileName).absolutePath } ?: ""
+                cfg.save(this)
+                hideSetupCard()
+                loadModelAsync()
+            }
+            else -> {
+                val discovered = ModelDiscovery.scan(this).firstOrNull()
+                if (discovered != null && discovered.hasVoicePack) {
+                    cfg.modelPath = discovered.backbone.absolutePath
+                    cfg.mmprojPath = discovered.mmproj?.absolutePath ?: ""
                     cfg.save(this)
                     hideSetupCard()
                     loadModelAsync()
-                }
-                else -> {
-                    val discovered = ModelDiscovery.scan(this).firstOrNull()
-                    if (discovered != null && discovered.hasVoicePack) {
-                        cfg.modelPath = discovered.backbone.absolutePath
-                        cfg.mmprojPath = discovered.mmproj?.absolutePath ?: ""
-                        cfg.save(this)
-                        hideSetupCard()
-                        loadModelAsync()
-                    } else {
-                        showSetupPrompt(ModelDownloader.FAST_VOICE)
-                    }
+                } else {
+                    showSetupPrompt(ModelDownloader.FAST_VOICE)
                 }
             }
         }
@@ -813,10 +794,10 @@ class MainActivity : Activity() {
                         val b = android.app.AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                             .setTitle("Generation error")
                             .setMessage(err)
-                            .setPositiveButton("Find NaN Op") { _, _ -> runNanProbeDialog() }
-                            .setNegativeButton("Debug Log") { _, _ -> showDebugLogDialog() }
+                            .setPositiveButton("Debug Log") { _, _ -> showDebugLogDialog() }
+                            .setNegativeButton("Close", null)
                         if (caps.usingGpu && (loadedOffloadKqv && loadedFlashAttn)) {
-                            b.setNeutralButton("Try F16 No-FA") { _, _ ->
+                            b.setNeutralButton("Use F16 No-FA") { _, _ ->
                                 cfg.useGpu = true
                                 cfg.nGpuLayers = 99
                                 cfg.offloadKqv = true
@@ -825,8 +806,6 @@ class MainActivity : Activity() {
                                 cfg.save(this@MainActivity)
                                 loadModelAsync()
                             }
-                        } else {
-                            b.setNeutralButton("Close", null)
                         }
                         b.show()
                     } else {
@@ -1020,54 +999,11 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun runNanProbeDialog() {
-        if (!caps.loaded) {
-            toast("Load a model first")
-            return
-        }
-        if (isGenerating.get()) {
-            toast("Wait for current turn to stop")
-            return
-        }
-        toast("Running per-op NaN probe…")
-        val snap = cfg.copy()
-        inferExec.execute {
-            val report = runCatching { engine.probeNanOp(snap) }
-                .getOrElse { "NaN probe failed: ${it.message}" }
-            ui.post {
-                val tv = TextView(this).apply {
-                    text = report
-                    setTextColor(0xFFE6EDF3.toInt())
-                    typeface = android.graphics.Typeface.MONOSPACE
-                    textSize = 11f
-                    setTextIsSelectable(true)
-                    setPadding(dp(14), dp(12), dp(14), dp(12))
-                }
-                val sv = ScrollView(this).apply {
-                    setBackgroundColor(0xFF0D1117.toInt())
-                    addView(tv)
-                }
-                android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                    .setTitle("First NaN Op Report")
-                    .setView(sv)
-                    .setPositiveButton("Copy") { _, _ ->
-                        val cm = getSystemService(android.content.ClipboardManager::class.java)
-                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("Aya NaN Probe", report))
-                        toast("Report copied")
-                    }
-                    .setNeutralButton("Debug Log") { _, _ -> showDebugLogDialog() }
-                    .setNegativeButton("Close", null)
-                    .show()
-            }
-        }
-    }
-
     private fun showDebugLogDialog() {
-        val compatLabel = EngineConfig.VK_COMPAT_LABELS.getOrElse(cfg.vkCompatMode) { "Default" }
         val header = buildString {
-            appendLine("=== Aya v1.4.3 Debug Log ===")
+            appendLine("=== Aya v1.4.4 Debug Log ===")
             appendLine("Device: ${Build.MODEL} (SDK ${Build.VERSION.SDK_INT})")
-            appendLine("Config: gpu=${cfg.useGpu} layers=${cfg.nGpuLayers} kvGpu=${cfg.offloadKqv} fa=${cfg.flashAttn} compat=${cfg.vkCompatMode}($compatLabel) kv=${cfg.kvQuant.label} ctx=${cfg.nCtx} t=${cfg.nThreads}/${cfg.nThreadsBatch} mode=${cfg.appMode.label}")
+            appendLine("Config: gpu=${cfg.useGpu} layers=${cfg.nGpuLayers} kvGpu=${cfg.offloadKqv} fa=${cfg.flashAttn} kv=${cfg.kvQuant.label} ctx=${cfg.nCtx} t=${cfg.nThreads}/${cfg.nThreadsBatch} mode=${cfg.appMode.label}")
             appendLine("Model: ${File(cfg.modelPath).name} | mmproj=${File(cfg.mmprojPath).name.ifEmpty { "none" }}")
             appendLine("Loaded: ${caps.loaded} usingGpu=${caps.usingGpu} gpuAvail=${caps.gpuAvailable} audioIn=${caps.hasAudioIn} audioOut=${caps.hasAudioOut} vis=${caps.hasVision} nCtx=${caps.nCtx}")
             appendLine("HW: ${tvHwInfo.text}")
@@ -1097,7 +1033,14 @@ class MainActivity : Activity() {
                 cm?.setPrimaryClip(android.content.ClipData.newPlainText("Aya Debug Log", fullText))
                 toast("Debug log copied")
             }
-            .setNeutralButton("Find NaN Op") { _, _ -> runNanProbeDialog() }
+            .setNeutralButton("Share") { _, _ ->
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "Aya v1.4.4 Debug Log")
+                    putExtra(Intent.EXTRA_TEXT, fullText)
+                }
+                startActivity(Intent.createChooser(intent, "Share debug log"))
+            }
             .setNegativeButton("Clear") { _, _ ->
                 runCatching { engine.clearDebugLog() }
                 toast("Debug log cleared")
@@ -1386,17 +1329,19 @@ class MainActivity : Activity() {
             tuningContainer.addView(row)
         }
 
+        val hasGpu = caps.gpuAvailable || detectedGpu.isNotEmpty()
+        val isAdreno = EngineConfig.isAdrenoGpu(detectedGpu)
+
         // Universal performance presets
         addSection("PERFORMANCE PRESET")
         addChipRow(HardwarePreset.values().map { it.label to (cfg.presetId == it.id) }) { idx ->
-            cfg.applyPreset(HardwarePreset.values()[idx])
+            cfg.applyPreset(HardwarePreset.values()[idx], isAdreno)
             cfg.save(this)
             updateBadges()
         }
 
         // Compute Backend (Vulkan GPU with automatic CPU fallback)
         addSection("COMPUTE BACKEND")
-        val hasGpu = caps.gpuAvailable || detectedGpu.isNotEmpty()
         addChipRow(listOf(
             "GPU (Vulkan)" to (cfg.useGpu && cfg.nGpuLayers > 0),
             "CPU (KleidiAI)" to (!cfg.useGpu || cfg.nGpuLayers <= 0)
@@ -1404,9 +1349,16 @@ class MainActivity : Activity() {
             if (idx == 0) {
                 cfg.useGpu = true
                 if (cfg.nGpuLayers <= 0) cfg.nGpuLayers = 99
+                cfg.offloadKqv = true
+                if (isAdreno) {
+                    cfg.kvQuant = KvQuant.F16
+                    cfg.flashAttn = false
+                }
             } else {
                 cfg.useGpu = false
                 cfg.nGpuLayers = 0
+                cfg.offloadKqv = false
+                cfg.flashAttn = true
             }
             cfg.save(this)
             updateBadges()
@@ -1431,42 +1383,6 @@ class MainActivity : Activity() {
                 cfg.save(this)
                 updateBadges()
             }
-            addSection("VULKAN ATTENTION & COMPATIBILITY")
-            val effectiveFa = if (cfg.kvQuant != KvQuant.F16) true else cfg.flashAttn
-            addChipRow(listOf(
-                "KV on GPU: ${if (cfg.offloadKqv) "ON" else "OFF"}" to cfg.offloadKqv,
-                "Flash Attn: ${if (effectiveFa) "ON" else "OFF"}" to effectiveFa
-            )) { idx ->
-                if (idx == 0) {
-                    cfg.offloadKqv = !cfg.offloadKqv
-                } else {
-                    if (effectiveFa) {
-                        cfg.flashAttn = false
-                        if (cfg.kvQuant != KvQuant.F16) {
-                            cfg.kvQuant = KvQuant.F16
-                            toast("Switched KV to F16 (required for Flash Attn OFF)")
-                        }
-                    } else {
-                        cfg.flashAttn = true
-                    }
-                }
-                cfg.save(this)
-                updateBadges()
-            }
-            addChipRow(EngineConfig.VK_COMPAT_LABELS.mapIndexed { i, lbl ->
-                lbl to (cfg.vkCompatMode == i)
-            }) { idx ->
-                cfg.vkCompatMode = idx
-                EngineConfig.commitVkCompatMode(this, idx)
-                toast("Compat: ${EngineConfig.VK_COMPAT_LABELS[idx]} — close & reopen app to apply")
-            }
-            val vkHint = TextView(this).apply {
-                text = "Compat modes take effect after restarting Aya (no longer disables F16). Use Debug Log → Find NaN Op to pinpoint the exact failing layer/op."
-                setTextColor(getColor(R.color.text_muted))
-                textSize = 10.5f
-                setPadding(dp(4), dp(4), dp(4), dp(2))
-            }
-            tuningContainer.addView(vkHint)
         }
 
         // KV Cache Quantization (Q4_0 / Q8_0 require Flash Attn ON; F16 supports Flash Attn OFF)
@@ -1476,6 +1392,25 @@ class MainActivity : Activity() {
             if (cfg.kvQuant != KvQuant.F16) cfg.flashAttn = true
             cfg.save(this)
             updateBadges()
+        }
+        if (cfg.useGpu && cfg.nGpuLayers > 0 && hasGpu && cfg.kvQuant == KvQuant.F16) {
+            val faOn = cfg.flashAttn
+            addChipRow(listOf(
+                "Flash Attn: OFF (Recommended)" to !faOn,
+                "Flash Attn: ON" to faOn
+            )) { idx ->
+                cfg.flashAttn = (idx == 1)
+                cfg.save(this)
+                updateBadges()
+            }
+        } else if (cfg.useGpu && cfg.nGpuLayers > 0 && isAdreno && cfg.kvQuant != KvQuant.F16) {
+            val adrenoNote = TextView(this).apply {
+                text = "Tip: Adreno GPUs work best with F16 KV + Flash Attn OFF (~20+ tok/s). Use CPU for 32K Q4_0."
+                setTextColor(getColor(R.color.text_muted))
+                textSize = 10.5f
+                setPadding(dp(4), dp(4), dp(4), dp(2))
+            }
+            tuningContainer.addView(adrenoNote)
         }
 
         // Context size

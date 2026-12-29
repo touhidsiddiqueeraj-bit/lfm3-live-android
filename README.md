@@ -15,8 +15,8 @@ Works across modern **`arm64-v8a` Android 12+ phones** (`ARMv8.2-a` with `dotpro
 ## Download (No Coding Needed)
 
 1. Go to the **[Releases page](https://github.com/touhidsiddiqueeraj-bit/lfm3-live-android/releases/latest)**.
-2. Download **`Aya-arm64.apk`** (~8 MB — AI model weights download automatically inside the app).
-3. Tap the APK on your phone to install *(updating from earlier `v1.0–v1.2` builds keeps your already-downloaded model intact!)*.
+2. Download **`Aya-arm64.apk`** (~17 MB — includes Vulkan GPU shaders; AI model weights download automatically inside the app).
+3. Tap the APK on your phone to install *(updating from earlier `v1.0–v1.4` builds keeps your already-downloaded model intact!)*.
 
 ---
 
@@ -27,12 +27,12 @@ Works across modern **`arm64-v8a` Android 12+ phones** (`ARMv8.2-a` with `dotpro
 3. **Tap the glowing orb and start talking.** That's it!
 
 ### Key Features
-- **Vulkan GPU acceleration (with automatic CPU fallback):** Offloads the LFM3 backbone and K/V cache to your phone's GPU (**Adreno, Mali, Xclipse, or Tensor**) via Android's universal `libvulkan.so` API, keeping `mtmd`/`LiquidCodec` safely on CPU. Switch between **`GPU (Vulkan)`** and **`CPU (KleidiAI)`** (or partial layer offload `All` / `16` / `8`) in **Settings → Compute Backend**. If a device lacks Vulkan or driver init fails, Aya falls back cleanly to CPU + KleidiAI.
+- **Vulkan GPU acceleration (with automatic Adreno tuning & CPU fallback):** Offloads the LFM3 backbone and K/V cache to your phone's GPU (**Adreno, Mali, Xclipse, or Tensor**) via Android's universal `libvulkan.so` API, keeping `mtmd`/`LiquidCodec` safely on CPU. On Qualcomm **Adreno** GPUs, Aya automatically defaults to **`F16` KV + `Flash Attn: OFF`** (verified clean at **~20.7 tok/s** on Adreno 825 — working around Qualcomm proprietary Vulkan Flash Attention `NaN`s). Switch between **`GPU (Vulkan)`** and **`CPU (KleidiAI)`** anytime in **Settings → Compute Backend**.
 - **Loudspeaker-first voice chat:** Plays out of the **main speaker** by default (`USAGE_MEDIA` + `MODE_NORMAL` + `VOICE_RECOGNITION` mic input), automatically honoring Bluetooth / wired headsets when connected. Switch to **Earpiece** anytime in **Settings → Audio Output**.
 - **One-tap New Chat (`+` button):** Located in the top floating glass bar — clears the KV context, captions, and any attached image instantly while keeping the model warm in RAM.
 - **Camera & Photo Vision (`LFM3-Omni-2B`):** Tap the **Camera** icon in the bottom dock to open a floating live preview (front/back flip, **Show Frame** snap, or **Gallery** photo picker). If the live camera is open when you speak or send a message, Aya automatically attaches the current frame!
 - **Smooth 0.5 s voice buffer (default):** Queues **500 ms** of audio before speaking (adjustable `250ms` / `500ms` / `750ms` / `1.0s` in Settings) with automatic mid-turn rebuffering, soft-limiter / `NaN` protection, and 8 ms micro-fades to eliminate holes and screeches.
-- **Full 32K context with Q4 KV cache:** Select the **`32K Q4`** preset (or **`Q4_0`** KV + **`32K`**) and tap **`Apply & Load`** — Aya resizes the context window **in place** without reloading weights from disk, auto-clamping `n_ubatch` to `128` for compact memory usage.
+- **Full 32K context with Q4 KV cache:** Select the **`32K Q4`** preset (uses **CPU + KleidiAI** automatically on Adreno since `Q4_0` KV requires Flash Attention) and tap **`Apply & Load`** — Aya resizes the context window **in place** without reloading weights from disk.
 - **Mode switcher:** **Live** (voice + captions, thinking OFF) · **Text** (fast typed chat, thinking OFF) · **Think** (typed `<think>` reasoning trace on `LFM3-Audio-2B` / `LFM3-1.7B`; automatically disabled on non-reasoning `LFM3-Omni-2B`).
 
 ### Optional: Other Models (One-Tap in Settings or Manual Download)
@@ -91,6 +91,8 @@ At launch, Aya detects both your **Vulkan GPU** and CPU core frequencies (`/sys/
 | **Max Speed** | **GPU (Vulkan)** | 6 | 8 | `Q4_0` | `4K` | 512 / 256 | 100 | Peak throughput & minimum RAM |
 | **32K Q4** | **GPU (Vulkan)** | 4 | 6 | `Q4_0` | `32K` | 512 / 128 | 100 | Long multi-turn conversations on mobile RAM |
 | **Cool** | **CPU (KleidiAI)** | 3 | 4 | `Q4_0` | `4K` | 256 / 128 | 25 | Extended sessions with lower heat & battery |
+
+> **Qualcomm Adreno note:** When an Adreno Vulkan GPU is detected, **Balanced** and **Max Speed** automatically select **`F16` KV + `Flash Attn: OFF`** on GPU (clean **~20.7 tok/s** on Adreno 825), while **32K Q4** routes to **CPU (KleidiAI)**.
 
 ### Live Telemetry Readout
 The top pill tracks real-time performance during every turn:

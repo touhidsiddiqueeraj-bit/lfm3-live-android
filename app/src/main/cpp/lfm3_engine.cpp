@@ -70,8 +70,6 @@ std::mutex              g_dbg_mutex;
 std::deque<std::string> g_dbg_lines;
 constexpr size_t        kMaxDbgLines = 450;
 const Clock::time_point g_dbg_epoch  = Clock::now();
-std::atomic<int>        g_vulkan_compat_mode{0};
-std::atomic<bool>       g_backend_inited{false};
 
 std::string dbg_timestamp() {
     const double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - g_dbg_epoch).count();
@@ -191,39 +189,6 @@ void ggml_android_log(enum ggml_log_level level, const char * text, void * /*use
         return; // silence spammy DEBUG logs for speed
     }
     __android_log_write(prio, "llama.cpp", text);
-}
-
-void apply_vulkan_env(int mode) {
-    // Always unset F16 disable (forces broken/crashing paths on Adreno 825)
-    static const char * kAllVars[] = {
-        "GGML_VK_DISABLE_F16",
-        "GGML_VK_DISABLE_FUSION",
-        "GGML_VK_DISABLE_GRAPH_OPTIMIZE",
-        "GGML_VK_DISABLE_COOPMAT",
-        "GGML_VK_DISABLE_COOPMAT2",
-        "GGML_VK_DISABLE_FA_FLIP",
-        "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT"
-    };
-    for (const char * v : kAllVars) {
-        unsetenv(v);
-    }
-    switch (mode) {
-        case 1: // No Fusion / Graph Opt
-            setenv("GGML_VK_DISABLE_FUSION", "1", 1);
-            setenv("GGML_VK_DISABLE_GRAPH_OPTIMIZE", "1", 1);
-            break;
-        case 2: // No Coopmat / FA Flip
-            setenv("GGML_VK_DISABLE_COOPMAT", "1", 1);
-            setenv("GGML_VK_DISABLE_COOPMAT2", "1", 1);
-            setenv("GGML_VK_DISABLE_FA_FLIP", "1", 1);
-            break;
-        case 3: // No IntDot / Fusion
-            setenv("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT", "1", 1);
-            setenv("GGML_VK_DISABLE_FUSION", "1", 1);
-            break;
-        default:
-            break;
-    }
 }
 
 // Streaming splitter for <think>...</think> blocks
@@ -822,11 +787,10 @@ struct Lfm3Engine::Impl {
         };
 
         dbg_logf(ANDROID_LOG_INFO,
-                 "TURN START mode=%s n_past=%d/%d gpu=%d kv_gpu=%d kv=%d fa=%d safe=%d open=\"%s\"",
+                 "TURN START mode=%s n_past=%d/%d gpu=%d kv_gpu=%d kv=%d fa=%d open=\"%s\"",
                  mode_str, n_past, cfg.n_ctx, caps.using_gpu ? 1 : 0,
                  (caps.using_gpu && cfg.offload_kqv) ? 1 : 0,
                  (int) cfg.kv_type, cfg.flash_attn ? 1 : 0,
-                 g_vulkan_compat_mode.load(),
                  escape_bytes(assistant_open, 48).c_str());
 
         if (use_gen_audio || use_pipeline_text) {
@@ -879,7 +843,7 @@ struct Lfm3Engine::Impl {
                          n_embd, hn, hi, hz, hmin, hmax, biases.size(), gen.next_is_text() ? 1 : 0);
                 if (hn > 0 || hi > 0) {
                     abort_turn(caps.using_gpu
-                        ? "GPU produced NaN/Inf embeddings. Check Debug Log, or try KV on GPU OFF / Vulkan Safe Mode / CPU."
+                        ? "GPU produced NaN embeddings. Try F16 KV with Flash Attn OFF, or switch to CPU."
                         : "Engine produced NaN/Inf embeddings. Check Debug Log.");
                     return;
                 }
@@ -962,7 +926,7 @@ struct Lfm3Engine::Impl {
                      top_id[2], top_v[2], token_piece_raw(top_id[2]).c_str());
             if (ln > 0 || li > 0 || (ln + li == 0 && lmin == lmax)) {
                 err = caps.using_gpu
-                    ? "Vulkan produced NaN/corrupt logits on this GPU. Check Debug Log or try KV on GPU OFF / Safe Mode / CPU."
+                    ? "GPU produced NaN logits. Try F16 KV with Flash Attn OFF, or switch to CPU."
                     : "Model produced NaN/corrupt logits. Check Debug Log.";
                 return false;
             }
@@ -1180,14 +1144,11 @@ std::once_flag g_backend_init_once;
 
 void ensure_backend_init() {
     std::call_once(g_backend_init_once, []() {
-        const int mode = g_vulkan_compat_mode.load();
-        apply_vulkan_env(mode);
         llama_log_set(ggml_android_log, nullptr);
         mtmd_helper_log_set(ggml_android_log, nullptr);
-        dbg_logf(ANDROID_LOG_INFO, "llama_backend_init (vulkan_compat_mode=%d)", mode);
+        dbg_logf(ANDROID_LOG_INFO, "llama_backend_init");
         try {
             llama_backend_init();
-            g_backend_inited.store(true);
         } catch (const std::exception & e) {
             dbg_logf(ANDROID_LOG_ERROR, "llama_backend_init exception: %s", e.what());
         } catch (...) {
@@ -1281,10 +1242,9 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
     impl_->cancel_requested.store(false);
 
     dbg_logf(ANDROID_LOG_INFO,
-             "Loading Aya/LFM3 (reuse=%d gpu=%d/%d kv_gpu=%d compat=%d [%s]): %s (mmproj: %s) ctx=%d batch=%d/%d kv=%d fa=%d t=%d/%d cpu=[%s]",
+             "Loading Aya/LFM3 (reuse=%d gpu=%d/%d kv_gpu=%d [%s]): %s (mmproj: %s) ctx=%d batch=%d/%d kv=%d fa=%d t=%d/%d cpu=[%s]",
              reuse_weights ? 1 : 0, want_gpu ? 1 : 0, effective.n_gpu_layers,
              (want_gpu && effective.offload_kqv) ? 1 : 0,
-             g_vulkan_compat_mode.load(),
              gpu_available ? gpu_name.c_str() : "none",
              effective.model_path.c_str(), effective.mmproj_path.c_str(),
              effective.n_ctx, effective.n_batch, effective.n_ubatch,
@@ -1549,11 +1509,10 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
 
     if (progress_cb) progress_cb(1.0f);
     dbg_logf(ANDROID_LOG_INFO,
-             "Loaded OK: desc=%s gpu=%d(%s) kv_gpu=%d compat=%d ctx=%d/%d ubatch=%d kv=%d fa=%d audio_in=%d(%dHz) audio_out=%d(%dHz) vis=%d think=%d omni=%d rss=%.1fMB simd=[%s]",
+             "Loaded OK: desc=%s gpu=%d(%s) kv_gpu=%d ctx=%d/%d ubatch=%d kv=%d fa=%d audio_in=%d(%dHz) audio_out=%d(%dHz) vis=%d think=%d omni=%d rss=%.1fMB simd=[%s]",
              caps.model_desc.c_str(), caps.using_gpu ? 1 : 0,
              caps.gpu_name.empty() ? "none" : caps.gpu_name.c_str(),
              (caps.using_gpu && effective.offload_kqv) ? 1 : 0,
-             g_vulkan_compat_mode.load(),
              caps.n_ctx, caps.n_ctx_train, effective.n_ubatch, (int) effective.kv_type,
              effective.flash_attn ? 1 : 0,
              caps.has_audio_in, caps.audio_in_rate,
@@ -1585,180 +1544,6 @@ std::string Lfm3Engine::detect_gpu_name() {
         dbg_logf(ANDROID_LOG_WARN, "detect_gpu_name unknown exception");
     }
     return "";
-}
-
-void Lfm3Engine::set_vulkan_compat_mode(int mode) {
-    const int clamped = std::max(0, std::min(3, mode));
-    g_vulkan_compat_mode.store(clamped);
-    if (!g_backend_inited.load()) {
-        apply_vulkan_env(clamped);
-        dbg_logf(ANDROID_LOG_INFO, "Vulkan compat mode set before init: %d", clamped);
-    } else {
-        dbg_logf(ANDROID_LOG_WARN, "Vulkan compat mode=%d requested after init (restart app to apply)", clamped);
-    }
-}
-
-namespace {
-
-struct NanProbeState {
-    int32_t nodes_checked = 0;
-    bool    found = false;
-    std::string report;
-    std::vector<uint8_t> scratch;
-};
-
-std::string fmt_tensor_brief(const ggml_tensor * t) {
-    if (!t) return "null";
-    const char * bname = t->buffer ? ggml_backend_buffer_name(t->buffer) : "none";
-    const char * name = (t->name[0] != '\0') ? t->name : "(unnamed)";
-    char buf[256];
-    std::snprintf(buf, sizeof(buf), "%s [op=%s type=%s buf=%s ne=%lldx%lldx%lldx%lld]",
-                  name, ggml_op_name(t->op), ggml_type_name(t->type), bname,
-                  (long long) t->ne[0], (long long) t->ne[1],
-                  (long long) t->ne[2], (long long) t->ne[3]);
-    return buf;
-}
-
-bool nan_probe_cb(struct ggml_tensor * t, bool ask, void * user_data) {
-    auto * st = static_cast<NanProbeState *>(user_data);
-    if (!st || !t) return false;
-    if (st->found) return false;
-    if (ask) {
-        if (t->op == GGML_OP_NONE) return false;
-        if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16) return false;
-        return true;
-    }
-    if (!t->data || !t->buffer) return true;
-    const size_t nbytes = ggml_nbytes(t);
-    const int64_t ne = ggml_nelements(t);
-    if (ne <= 0 || nbytes == 0 || nbytes > (16u * 1024u * 1024u)) return true;
-
-    if (st->scratch.size() < nbytes) st->scratch.resize(nbytes);
-    ggml_backend_tensor_get(t, st->scratch.data(), 0, nbytes);
-
-    int64_t n_nan = 0, n_inf = 0;
-    if (t->type == GGML_TYPE_F32) {
-        const float * f = reinterpret_cast<const float *>(st->scratch.data());
-        const int64_t count = std::min(ne, (int64_t) (nbytes / sizeof(float)));
-        for (int64_t i = 0; i < count; i++) {
-            if (std::isnan(f[i])) n_nan++;
-            else if (std::isinf(f[i])) n_inf++;
-        }
-    } else if (t->type == GGML_TYPE_F16) {
-        const ggml_fp16_t * h = reinterpret_cast<const ggml_fp16_t *>(st->scratch.data());
-        const int64_t count = std::min(ne, (int64_t) (nbytes / sizeof(ggml_fp16_t)));
-        for (int64_t i = 0; i < count; i++) {
-            float v = ggml_fp16_to_fp32(h[i]);
-            if (std::isnan(v)) n_nan++;
-            else if (std::isinf(v)) n_inf++;
-        }
-    }
-    st->nodes_checked++;
-    if (n_nan > 0 || n_inf > 0) {
-        st->found = true;
-        std::ostringstream oss;
-        oss << "FIRST NAN/INF at node #" << st->nodes_checked << ":\n  " << fmt_tensor_brief(t)
-            << "\n  nan=" << n_nan << " inf=" << n_inf << " of " << ne;
-        for (int i = 0; i < 3; i++) {
-            if (t->src[i]) {
-                oss << "\n  src" << i << ": " << fmt_tensor_brief(t->src[i]);
-            }
-        }
-        st->report = oss.str();
-        return false; // stop graph immediately
-    }
-    return true;
-}
-
-} // namespace
-
-std::string Lfm3Engine::probe_nan_op(const LoadConfig & cfg) {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    if (!impl_->model || !impl_->vocab) {
-        return "Model is not loaded yet. Load the model first, then tap Find NaN Op.";
-    }
-    const bool want_gpu = cfg.use_gpu && cfg.n_gpu_layers > 0 && impl_->caps.gpu_available;
-    const bool use_gpu_kv = want_gpu && cfg.offload_kqv;
-    const bool use_fa = (cfg.kv_type != KvCacheType::F16) ? true : cfg.flash_attn;
-
-    dbg_logf(ANDROID_LOG_INFO,
-             "NAN PROBE START gpu=%d kv_gpu=%d kv=%d fa=%d compat=%d",
-             want_gpu ? 1 : 0, use_gpu_kv ? 1 : 0, (int) cfg.kv_type,
-             use_fa ? 1 : 0, g_vulkan_compat_mode.load());
-
-    NanProbeState st;
-    llama_context_params cp = llama_context_default_params();
-    cp.n_ctx             = 512;
-    cp.n_batch           = 64;
-    cp.n_ubatch          = 64;
-    cp.n_seq_max         = 1;
-    cp.n_threads         = std::max(1, cfg.n_threads);
-    cp.n_threads_batch   = std::max(1, cfg.n_threads_batch);
-    cp.flash_attn_type   = use_fa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
-    cp.type_k            = map_kv_type(cfg.kv_type);
-    cp.type_v            = map_kv_type(cfg.kv_type);
-    cp.embeddings        = true;
-    cp.offload_kqv       = use_gpu_kv;
-    cp.kv_unified        = true;
-    cp.no_perf           = true;
-    cp.cb_eval           = nan_probe_cb;
-    cp.cb_eval_user_data = &st;
-
-    llama_context * pctx = nullptr;
-    try {
-        pctx = llama_init_from_model(impl_->model, cp);
-    } catch (const std::exception & e) {
-        std::string msg = std::string("NaN probe context init threw: ") + e.what();
-        dbg_logf(ANDROID_LOG_ERROR, "%s", msg.c_str());
-        return msg;
-    } catch (...) {
-        dbg_logf(ANDROID_LOG_ERROR, "NaN probe context init threw unknown exception");
-        return "NaN probe context init failed (unknown exception).";
-    }
-    if (!pctx) {
-        std::string msg = "NaN probe failed to allocate 512-ctx side context: " + get_last_llama_err();
-        dbg_logf(ANDROID_LOG_ERROR, "%s", msg.c_str());
-        return msg;
-    }
-
-    auto toks = tokenize_str(impl_->vocab, "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n", true);
-    llama_batch_ext * batch = llama_batch_ext_init(pctx);
-    int32_t rc = -1;
-    if (batch && !toks.empty()) {
-        for (size_t i = 0; i < toks.size(); i++) {
-            int32_t idx = llama_batch_ext_add_token(batch, 0, toks[i]);
-            llama_pos pos = (llama_pos) i;
-            llama_batch_ext_set_pos(batch, idx, &pos);
-            if (i + 1 == toks.size()) {
-                llama_batch_ext_set_output_logits(batch, idx, true);
-            }
-        }
-        rc = llama_process(pctx, LLAMA_PROCESS_TYPE_DECODE, batch);
-    }
-    if (batch) llama_batch_ext_free(batch);
-
-    std::string out;
-    if (st.found) {
-        out = st.report;
-        dbg_logf(ANDROID_LOG_ERROR, "%s", out.c_str());
-    } else if (rc != 0) {
-        std::ostringstream oss;
-        oss << "NaN probe decode ended with rc=" << rc << " after checking "
-            << st.nodes_checked << " nodes. last_err=" << get_last_llama_err();
-        out = oss.str();
-        dbg_logf(ANDROID_LOG_WARN, "%s", out.c_str());
-    } else {
-        std::ostringstream oss;
-        oss << "NO NaN found across " << st.nodes_checked
-            << " nodes when run individually with cb_eval (gpu=" << (want_gpu ? 1 : 0)
-            << " kv_gpu=" << (use_gpu_kv ? 1 : 0) << " kv=" << (int) cfg.kv_type
-            << " fa=" << (use_fa ? 1 : 0) << ")."
-            << "\nThis strongly indicates a Vulkan op FUSION or GRAPH_OPTIMIZE bug (try Compat: No Fusion)!";
-        out = oss.str();
-        dbg_logf(ANDROID_LOG_INFO, "%s", out.c_str());
-    }
-    llama_free(pctx);
-    return out;
 }
 
 std::string Lfm3Engine::get_debug_log() {

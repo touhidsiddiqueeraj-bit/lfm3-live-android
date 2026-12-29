@@ -110,30 +110,6 @@ Java_com_lfm3_live_NativeEngine_nativeGetRssMb(JNIEnv * /*env*/, jobject /*thiz*
     return (jfloat) lfm3::CpuTopology::get_rss_mb();
 }
 
-JNIEXPORT void JNICALL
-Java_com_lfm3_live_NativeEngine_nativeSetVulkanCompatMode(JNIEnv * /*env*/, jobject /*thiz*/, jint mode) {
-    lfm3::Lfm3Engine::set_vulkan_compat_mode((int) mode);
-}
-
-JNIEXPORT jbyteArray JNICALL
-Java_com_lfm3_live_NativeEngine_nativeProbeNanOp(
-        JNIEnv * env, jobject /*thiz*/,
-        jint n_threads, jint n_threads_batch,
-        jint kv_type, jboolean flash_attn,
-        jboolean use_gpu, jint n_gpu_layers,
-        jboolean offload_kqv) {
-    lfm3::LoadConfig cfg;
-    cfg.n_threads       = n_threads;
-    cfg.n_threads_batch = n_threads_batch;
-    cfg.kv_type         = static_cast<lfm3::KvCacheType>(kv_type);
-    cfg.flash_attn      = flash_attn == JNI_TRUE;
-    cfg.use_gpu         = use_gpu == JNI_TRUE;
-    cfg.n_gpu_layers    = n_gpu_layers;
-    cfg.offload_kqv     = offload_kqv == JNI_TRUE;
-    std::string report = g_engine.probe_nan_op(cfg);
-    return to_jbytes(env, report);
-}
-
 JNIEXPORT jbyteArray JNICALL
 Java_com_lfm3_live_NativeEngine_nativeGetDebugLog(JNIEnv * env, jobject /*thiz*/) {
     std::string log = lfm3::Lfm3Engine::get_debug_log();

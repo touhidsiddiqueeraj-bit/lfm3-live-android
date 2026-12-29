@@ -51,7 +51,6 @@ data class EngineConfig(
     var useGpu: Boolean = true,
     var nGpuLayers: Int = 99,
     var offloadKqv: Boolean = true,
-    var vkCompatMode: Int = 0, // 0=Default, 1=NoFusion, 2=NoCoopmat/FAFlip, 3=NoIntDot
     var appMode: AppMode = AppMode.LIVE_VOICE,
     var useSpeaker: Boolean = true, // true = loudspeaker (Gemini Live style), false = earpiece
     var handsFreeVad: Boolean = true,
@@ -66,7 +65,7 @@ data class EngineConfig(
     var audioTemp: Float = -1.0f, // -1 uses GGUF recommended default
     var presetId: String = HardwarePreset.BALANCED.id
 ) {
-    fun applyPreset(p: HardwarePreset) {
+    fun applyPreset(p: HardwarePreset, isAdrenoVulkan: Boolean = false) {
         presetId = p.id
         nThreads = p.nThreads
         nThreadsBatch = p.nThreadsBatch
@@ -77,8 +76,25 @@ data class EngineConfig(
         pollLevel = p.pollLevel
         useGpu = p.useGpu
         nGpuLayers = p.nGpuLayers
+        offloadKqv = p.useGpu
         flashAttn = true
         pinCores = true
+
+        // Qualcomm proprietary Adreno Vulkan drivers produce NaNs in LFM3 FLASH_ATTN_EXT;
+        // F16 KV + Flash Attn OFF keeps 100% of layers & KV on GPU cleanly (~20+ tok/s on Adreno 825).
+        if (isAdrenoVulkan && useGpu) {
+            if (p == HardwarePreset.FULL_CTX_LOW_RAM) {
+                // 32K Q4_0 requires Flash Attn ON, so route 32K Q4 to CPU (KleidiAI).
+                useGpu = false
+                nGpuLayers = 0
+                offloadKqv = false
+                flashAttn = true
+            } else {
+                kvQuant = KvQuant.F16
+                flashAttn = false
+                offloadKqv = true
+            }
+        }
     }
 
     fun save(ctx: Context) {
@@ -98,7 +114,6 @@ data class EngineConfig(
             putBoolean("useGpu", useGpu)
             putInt("nGpuLayers", nGpuLayers)
             putBoolean("offloadKqv", offloadKqv)
-            putInt("vkCompatMode", vkCompatMode)
             putInt("appMode", appMode.id)
             putBoolean("useSpeaker", useSpeaker)
             putBoolean("handsFreeVad", handsFreeVad)
@@ -129,10 +144,12 @@ data class EngineConfig(
 
         val CONTEXT_SIZES = intArrayOf(2048, 4096, 8192, 16384, 32768)
         val REPLY_BUFFERS_MS = intArrayOf(250, 500, 750, 1000)
-        val VK_COMPAT_LABELS = arrayOf("Default", "No Fusion", "No Coopmat", "No IntDot")
 
         private fun prefs(ctx: Context): SharedPreferences =
             ctx.getSharedPreferences("lfm3_live_cfg", Context.MODE_PRIVATE)
+
+        fun isAdrenoGpu(gpuName: String): Boolean =
+            gpuName.contains("adreno", ignoreCase = true)
 
         fun markGpuLoadPending(ctx: Context, pending: Boolean) {
             // Synchronous commit() so the sentinel persists even if a native Vulkan driver crashes or ANRs.
@@ -142,22 +159,29 @@ data class EngineConfig(
         fun isGpuLoadPending(ctx: Context): Boolean =
             prefs(ctx).getBoolean("gpuLoadPending", false)
 
-        fun commitVkCompatMode(ctx: Context, mode: Int) {
-            prefs(ctx).edit().putInt("vkCompatMode", mode.coerceIn(0, 3)).commit()
+        fun applyAdrenoDefaultOnceIfNeeded(ctx: Context, cfg: EngineConfig): Boolean {
+            val sp = prefs(ctx)
+            if (sp.getBoolean("adrenoF16DefaultApplied", false)) return false
+            sp.edit().putBoolean("adrenoF16DefaultApplied", true).commit()
+            if (cfg.useGpu && cfg.nGpuLayers > 0 && cfg.offloadKqv && cfg.flashAttn) {
+                cfg.kvQuant = KvQuant.F16
+                cfg.flashAttn = false
+                if (cfg.nCtx > 16384) cfg.nCtx = 8192
+                cfg.save(ctx)
+                return true
+            }
+            return false
         }
-
-        fun markVkInitPending(ctx: Context, pending: Boolean) {
-            prefs(ctx).edit().putBoolean("vkInitPending", pending).commit()
-        }
-
-        fun isVkInitPending(ctx: Context): Boolean =
-            prefs(ctx).getBoolean("vkInitPending", false)
 
         fun load(ctx: Context): EngineConfig {
             val sp = prefs(ctx)
-            // Clear legacy v1.4.2 vulkanSafeMode flag that set GGML_VK_DISABLE_F16 and crashed Adreno 825.
-            if (sp.contains("vulkanSafeMode")) {
-                sp.edit().remove("vulkanSafeMode").commit()
+            // Remove legacy v1.4.2/v1.4.3 diagnostic flags cleanly on upgrade.
+            if (sp.contains("vulkanSafeMode") || sp.contains("vkCompatMode") || sp.contains("vkInitPending")) {
+                sp.edit()
+                    .remove("vulkanSafeMode")
+                    .remove("vkCompatMode")
+                    .remove("vkInitPending")
+                    .commit()
             }
             val kvId = sp.getInt("kvQuant", KvQuant.Q8_0.id)
             val kv = KvQuant.values().firstOrNull { it.id == kvId } ?: KvQuant.Q8_0
@@ -182,7 +206,6 @@ data class EngineConfig(
                 useGpu = sp.getBoolean("useGpu", true),
                 nGpuLayers = sp.getInt("nGpuLayers", 99),
                 offloadKqv = sp.getBoolean("offloadKqv", true),
-                vkCompatMode = sp.getInt("vkCompatMode", 0).coerceIn(0, 3),
                 appMode = AppMode.values().firstOrNull { it.id == modeId } ?: AppMode.LIVE_VOICE,
                 useSpeaker = sp.getBoolean("useSpeaker", true),
                 handsFreeVad = sp.getBoolean("handsFreeVad", true),

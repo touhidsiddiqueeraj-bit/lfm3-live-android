@@ -38,14 +38,6 @@ class NativeEngine {
     fun detectHardware(): String = nativeDetectHardware()
     fun detectGpu(): String = nativeDetectGpu()
     fun getRssMb(): Float = nativeGetRssMb()
-    fun setVulkanCompatMode(mode: Int) = nativeSetVulkanCompatMode(mode)
-    fun probeNanOp(cfg: EngineConfig): String = String(
-        nativeProbeNanOp(
-            cfg.nThreads, cfg.nThreadsBatch, cfg.kvQuant.id, cfg.flashAttn,
-            cfg.useGpu, cfg.nGpuLayers, cfg.offloadKqv
-        ),
-        Charsets.UTF_8
-    )
     fun getDebugLog(): String = String(nativeGetDebugLog(), Charsets.UTF_8)
     fun clearDebugLog() = nativeClearDebugLog()
 
@@ -142,13 +134,6 @@ class NativeEngine {
     private external fun nativeDetectHardware(): String
     private external fun nativeDetectGpu(): String
     private external fun nativeGetRssMb(): Float
-    private external fun nativeSetVulkanCompatMode(mode: Int)
-    private external fun nativeProbeNanOp(
-        nThreads: Int, nThreadsBatch: Int,
-        kvType: Int, flashAttn: Boolean,
-        useGpu: Boolean, nGpuLayers: Int,
-        offloadKqv: Boolean
-    ): ByteArray
     private external fun nativeGetDebugLog(): ByteArray
     private external fun nativeClearDebugLog()
     private external fun nativeLoad(
