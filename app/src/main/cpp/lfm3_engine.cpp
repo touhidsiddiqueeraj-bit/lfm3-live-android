@@ -840,11 +840,30 @@ struct Lfm3Engine::Impl {
 // Public Lfm3Engine methods
 // ---------------------------------------------------------------------------
 
+namespace {
+
+std::once_flag g_backend_init_once;
+
+void ensure_backend_init() {
+    std::call_once(g_backend_init_once, []() {
+        llama_log_set(ggml_android_log, nullptr);
+        mtmd_helper_log_set(ggml_android_log, nullptr);
+        try {
+            llama_backend_init();
+        } catch (const std::exception & e) {
+            ALOGE("llama_backend_init exception: %s", e.what());
+        } catch (...) {
+            ALOGE("llama_backend_init unknown exception");
+        }
+    });
+}
+
+} // namespace
+
 Lfm3Engine::Lfm3Engine() : impl_(new Impl()) {
     impl_->topo = CpuTopology::detect();
-    llama_log_set(ggml_android_log, nullptr);
-    mtmd_helper_log_set(ggml_android_log, nullptr);
-    llama_backend_init();
+    // Do NOT call llama_backend_init() here: static global init runs on the Android UI thread
+    // during System.loadLibrary(), where Vulkan driver initialization can stall or black-screen launch.
 }
 
 Lfm3Engine::~Lfm3Engine() {
@@ -853,6 +872,7 @@ Lfm3Engine::~Lfm3Engine() {
 }
 
 bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::function<void(float)> & progress_cb) {
+    ensure_backend_init();
     std::lock_guard<std::mutex> lock(impl_->mutex);
     clear_last_llama_err();
 
@@ -932,18 +952,32 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
           impl_->topo.summary.c_str());
 
     auto load_backbone = [&](bool try_gpu) -> bool {
-        llama_model_params mparams = llama_model_default_params();
-        mparams.n_gpu_layers    = try_gpu ? effective.n_gpu_layers : 0;
-        mparams.load_mode       = effective.use_mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
-        mparams.use_extra_bufts = true;
-        mparams.check_tensors   = false;
+        try {
+            llama_model_params mparams = llama_model_default_params();
+            mparams.n_gpu_layers    = try_gpu ? effective.n_gpu_layers : 0;
+            mparams.load_mode       = effective.use_mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
+            mparams.use_extra_bufts = true;
+            mparams.check_tensors   = false;
 
-        LoadProgressState prog_model{ progress_cb, 0.0f, effective.mmproj_path.empty() ? 0.90f : 0.65f };
-        mparams.progress_callback = llama_progress_trampoline;
-        mparams.progress_callback_user_data = &prog_model;
+            LoadProgressState prog_model{ progress_cb, 0.0f, effective.mmproj_path.empty() ? 0.90f : 0.65f };
+            mparams.progress_callback = llama_progress_trampoline;
+            mparams.progress_callback_user_data = &prog_model;
 
-        impl_->model = llama_model_load_from_file(effective.model_path.c_str(), mparams);
-        return impl_->model != nullptr;
+            impl_->model = llama_model_load_from_file(effective.model_path.c_str(), mparams);
+            return impl_->model != nullptr;
+        } catch (const std::exception & e) {
+            ALOGE("load_backbone exception (gpu=%d): %s", try_gpu ? 1 : 0, e.what());
+            std::lock_guard<std::mutex> lk(g_err_mutex);
+            g_last_llama_err = e.what();
+            impl_->model = nullptr;
+            return false;
+        } catch (...) {
+            ALOGE("load_backbone unknown exception (gpu=%d)", try_gpu ? 1 : 0);
+            std::lock_guard<std::mutex> lk(g_err_mutex);
+            g_last_llama_err = "Unknown native exception while loading model";
+            impl_->model = nullptr;
+            return false;
+        }
     };
 
     // 1. Load backbone model (Vulkan GPU offload with automatic CPU + KleidiAI fallback)
@@ -1004,15 +1038,30 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
     };
 
     auto try_init_ctx = [&](bool use_gpu_kv, llama_context_params & out_cparams) -> bool {
+        auto safe_init = [&](const llama_context_params & p) -> llama_context * {
+            try {
+                return llama_init_from_model(impl_->model, p);
+            } catch (const std::exception & e) {
+                ALOGE("llama_init_from_model exception (gpu_kv=%d): %s", use_gpu_kv ? 1 : 0, e.what());
+                std::lock_guard<std::mutex> lk(g_err_mutex);
+                g_last_llama_err = e.what();
+                return nullptr;
+            } catch (...) {
+                ALOGE("llama_init_from_model unknown exception (gpu_kv=%d)", use_gpu_kv ? 1 : 0);
+                std::lock_guard<std::mutex> lk(g_err_mutex);
+                g_last_llama_err = "Unknown native exception while creating context";
+                return nullptr;
+            }
+        };
         out_cparams = make_cparams(effective.n_ubatch, use_gpu_kv);
-        impl_->lctx = llama_init_from_model(impl_->model, out_cparams);
+        impl_->lctx = safe_init(out_cparams);
         if (!impl_->lctx && effective.n_ubatch > 128) {
             ALOGW("llama_init_from_model failed at ubatch=%d (gpu_kv=%d), retrying ubatch=128", effective.n_ubatch, use_gpu_kv ? 1 : 0);
             clear_last_llama_err();
             effective.n_ubatch = 128;
             impl_->cfg.n_ubatch = 128;
             out_cparams = make_cparams(128, use_gpu_kv);
-            impl_->lctx = llama_init_from_model(impl_->model, out_cparams);
+            impl_->lctx = safe_init(out_cparams);
         }
         if (!impl_->lctx && effective.n_ubatch > 64) {
             ALOGW("llama_init_from_model failed at ubatch=128 (gpu_kv=%d), retrying ubatch=64", use_gpu_kv ? 1 : 0);
@@ -1020,7 +1069,7 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
             effective.n_ubatch = 64;
             impl_->cfg.n_ubatch = 64;
             out_cparams = make_cparams(64, use_gpu_kv);
-            impl_->lctx = llama_init_from_model(impl_->model, out_cparams);
+            impl_->lctx = safe_init(out_cparams);
         }
         return impl_->lctx != nullptr;
     };
@@ -1152,19 +1201,25 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
 }
 
 std::string Lfm3Engine::detect_gpu_name() {
-    llama_backend_init();
-    const size_t count = ggml_backend_dev_count();
-    for (size_t i = 0; i < count; i++) {
-        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-        if (!dev) continue;
-        const auto type = ggml_backend_dev_type(dev);
-        if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-            const char * desc = ggml_backend_dev_description(dev);
-            if (desc && desc[0] != '\0') return std::string(desc);
-            const char * name = ggml_backend_dev_name(dev);
-            if (name && name[0] != '\0') return std::string(name);
-            return "Vulkan GPU";
+    ensure_backend_init();
+    try {
+        const size_t count = ggml_backend_dev_count();
+        for (size_t i = 0; i < count; i++) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (!dev) continue;
+            const auto type = ggml_backend_dev_type(dev);
+            if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                const char * desc = ggml_backend_dev_description(dev);
+                if (desc && desc[0] != '\0') return std::string(desc);
+                const char * name = ggml_backend_dev_name(dev);
+                if (name && name[0] != '\0') return std::string(name);
+                return "Vulkan GPU";
+            }
         }
+    } catch (const std::exception & e) {
+        ALOGW("detect_gpu_name exception: %s", e.what());
+    } catch (...) {
+        ALOGW("detect_gpu_name unknown exception");
     }
     return "";
 }

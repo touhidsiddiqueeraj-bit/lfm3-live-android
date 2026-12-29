@@ -151,42 +151,79 @@ class MainActivity : Activity() {
         engine.vadConfigure(cfg.vadSensitivity, cfg.vadHangoverMs)
         audio.setPrebufferMs(cfg.replyBufferMs)
         audio.setSpeakerMode(this, cfg.useSpeaker)
-        val hw = runCatching { engine.detectHardware() }.getOrDefault("arm64-v8a")
-        detectedGpu = runCatching { engine.detectGpu() }.getOrDefault("")
+
+        // Crash-guard: if a previous GPU launch crashed/hung natively before finishing load,
+        // automatically recover to CPU (KleidiAI) so the app never black-screen boot-loops.
+        var recoveredFromGpuCrash = false
+        if (EngineConfig.isGpuLoadPending(this)) {
+            EngineConfig.markGpuLoadPending(this, false)
+            if (cfg.useGpu) {
+                cfg.useGpu = false
+                cfg.nGpuLayers = 0
+                cfg.save(this)
+                recoveredFromGpuCrash = true
+            }
+        }
+
         val deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Device"
-        tvHwInfo.text = "$deviceName • $hw"
+        tvHwInfo.text = "$deviceName • Detecting CPU / GPU…"
 
         updateModeUI()
         updateBadges()
-        refreshTelemetry(0f, 0f, engine.getRssMb(), 0, cfg.nCtx)
+        refreshTelemetry(0f, 0f, 0f, 0, cfg.nCtx)
         buildTuningControls()
         refreshQuickDownloads()
         refreshModelList()
 
-        // Zero-setup startup: auto-load saved or discovered model, otherwise show single Download button!
-        when {
-            cfg.modelPath.isNotEmpty() && File(cfg.modelPath).exists() -> {
-                hideSetupCard()
-                loadModelAsync()
+        // Render the first glassmorphic frame immediately before touching Vulkan or model loading!
+        window.decorView.post {
+            if (recoveredFromGpuCrash) {
+                toast("Previous GPU launch didn't finish — switched to CPU")
             }
-            ModelDownloader.isInstalled(this, ModelDownloader.FAST_VOICE) -> {
-                val dir = ModelDownloader.modelsDir(this)
-                cfg.modelPath = File(dir, ModelDownloader.FAST_VOICE.backbone.fileName).absolutePath
-                cfg.mmprojPath = ModelDownloader.FAST_VOICE.mmproj?.let { File(dir, it.fileName).absolutePath } ?: ""
-                cfg.save(this)
-                hideSetupCard()
-                loadModelAsync()
+
+            // Probe CPU & Vulkan GPU strictly off the Main UI thread
+            inferExec.execute {
+                val hw = runCatching { engine.detectHardware() }.getOrDefault("arm64-v8a")
+                val gpu = runCatching { engine.detectGpu() }.getOrDefault("")
+                val rss = runCatching { engine.getRssMb() }.getOrDefault(0f)
+                ui.post {
+                    detectedGpu = gpu
+                    tvHwInfo.text = "$deviceName • $hw"
+                    updateBadges()
+                    if (!isLoading.get() && !caps.loaded) {
+                        refreshTelemetry(0f, 0f, rss, 0, cfg.nCtx)
+                    }
+                    if (sheetOverlay.visibility == View.VISIBLE) {
+                        buildTuningControls()
+                    }
+                }
             }
-            else -> {
-                val discovered = ModelDiscovery.scan(this).firstOrNull()
-                if (discovered != null && discovered.hasVoicePack) {
-                    cfg.modelPath = discovered.backbone.absolutePath
-                    cfg.mmprojPath = discovered.mmproj?.absolutePath ?: ""
+
+            // Zero-setup startup: auto-load saved or discovered model, otherwise show single Download button!
+            when {
+                cfg.modelPath.isNotEmpty() && File(cfg.modelPath).exists() -> {
+                    hideSetupCard()
+                    loadModelAsync()
+                }
+                ModelDownloader.isInstalled(this, ModelDownloader.FAST_VOICE) -> {
+                    val dir = ModelDownloader.modelsDir(this)
+                    cfg.modelPath = File(dir, ModelDownloader.FAST_VOICE.backbone.fileName).absolutePath
+                    cfg.mmprojPath = ModelDownloader.FAST_VOICE.mmproj?.let { File(dir, it.fileName).absolutePath } ?: ""
                     cfg.save(this)
                     hideSetupCard()
                     loadModelAsync()
-                } else {
-                    showSetupPrompt(ModelDownloader.FAST_VOICE)
+                }
+                else -> {
+                    val discovered = ModelDiscovery.scan(this).firstOrNull()
+                    if (discovered != null && discovered.hasVoicePack) {
+                        cfg.modelPath = discovered.backbone.absolutePath
+                        cfg.mmprojPath = discovered.mmproj?.absolutePath ?: ""
+                        cfg.save(this)
+                        hideSetupCard()
+                        loadModelAsync()
+                    } else {
+                        showSetupPrompt(ModelDownloader.FAST_VOICE)
+                    }
                 }
             }
         }
@@ -751,15 +788,29 @@ class MainActivity : Activity() {
         hideSetupCard()
         loadProgress.visibility = View.VISIBLE
         loadProgress.progress = 2
-        setVisualState(GlassBackgroundView.VisualState.THINKING, "PREPARING AYA")
-
         val requestedCfg = cfg.copy()
+        val loadingLabel = if (requestedCfg.useGpu && requestedCfg.nGpuLayers > 0) {
+            "PREPARING AYA (GPU)"
+        } else {
+            "PREPARING AYA (CPU)"
+        }
+        setVisualState(GlassBackgroundView.VisualState.THINKING, loadingLabel)
+
         inferExec.execute {
-            val res = engine.load(requestedCfg, object : NativeEngine.ProgressListener {
-                override fun onProgress(progress: Float) {
-                    ui.post { loadProgress.progress = (progress * 100).toInt().coerceIn(0, 100) }
+            if (requestedCfg.useGpu && requestedCfg.nGpuLayers > 0) {
+                EngineConfig.markGpuLoadPending(this@MainActivity, true)
+            }
+            val res = try {
+                engine.load(requestedCfg, object : NativeEngine.ProgressListener {
+                    override fun onProgress(progress: Float) {
+                        ui.post { loadProgress.progress = (progress * 100).toInt().coerceIn(0, 100) }
+                    }
+                })
+            } finally {
+                if (requestedCfg.useGpu && requestedCfg.nGpuLayers > 0) {
+                    EngineConfig.markGpuLoadPending(this@MainActivity, false)
                 }
-            })
+            }
             val newCaps = engine.getCaps()
             isLoading.set(false)
             ui.post {

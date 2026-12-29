@@ -129,6 +129,14 @@ data class EngineConfig(
         private fun prefs(ctx: Context): SharedPreferences =
             ctx.getSharedPreferences("lfm3_live_cfg", Context.MODE_PRIVATE)
 
+        fun markGpuLoadPending(ctx: Context, pending: Boolean) {
+            // Synchronous commit() so the sentinel persists even if a native Vulkan driver crashes or ANRs.
+            prefs(ctx).edit().putBoolean("gpuLoadPending", pending).commit()
+        }
+
+        fun isGpuLoadPending(ctx: Context): Boolean =
+            prefs(ctx).getBoolean("gpuLoadPending", false)
+
         fun load(ctx: Context): EngineConfig {
             val sp = prefs(ctx)
             val kvId = sp.getInt("kvQuant", KvQuant.Q8_0.id)
