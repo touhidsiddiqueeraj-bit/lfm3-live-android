@@ -105,6 +105,7 @@ class MainActivity : Activity() {
     private var loadedKv: KvQuant? = null
     private var loadedUseGpu = false
     private var loadedGpuLayers = 0
+    private var loadedOffloadKqv = true
     private var detectedGpu = ""
     private val liveLoopActive = AtomicBoolean(false)
     private val isGenerating = AtomicBoolean(false)
@@ -139,6 +140,8 @@ class MainActivity : Activity() {
         setContentView(R.layout.activity_main)
 
         cfg = EngineConfig.load(this)
+        // Must be applied before any llama_backend_init() / Vulkan driver initialization call.
+        runCatching { engine.setVulkanSafeMode(cfg.vulkanSafeMode) }
         cameraHelper = CameraHelper(this).apply {
             onError = { msg -> ui.post { toast(msg) } }
         }
@@ -408,6 +411,9 @@ class MainActivity : Activity() {
                     toast("RAM freed")
                 }
             }
+        }
+        findViewById<View>(R.id.btnDebugLog).setOnClickListener {
+            showDebugLogDialog()
         }
     }
 
@@ -725,21 +731,36 @@ class MainActivity : Activity() {
         override fun onText(utf8Bytes: ByteArray, isThinking: Boolean) {
             val chunk = String(utf8Bytes, Charsets.UTF_8)
             ui.post {
-                captionCard.visibility = View.VISIBLE
                 if (isThinking) {
                     thinkBuf.append(chunk)
-                    tvThinkToggle.visibility = View.VISIBLE
-                    tvThinkBody.text = thinkBuf.toString()
-                    if (!thinkExpanded) {
-                        tvThinkToggle.text = "Thinking… ▾"
+                    val shownThink = formatCaptionDisplay(thinkBuf.toString())
+                    if (shownThink.isNotEmpty()) {
+                        captionCard.visibility = View.VISIBLE
+                        tvThinkToggle.visibility = View.VISIBLE
+                        tvThinkBody.text = shownThink
+                        if (!thinkExpanded) {
+                            tvThinkToggle.text = "Thinking… ▾"
+                        }
+                        clampCaptionHeight()
                     }
                 } else {
                     replyBuf.append(chunk)
-                    tvCaption.text = replyBuf.toString()
-                    if (thinkBuf.isNotEmpty() && !thinkExpanded) {
-                        tvThinkToggle.text = "Thinking trace ▾"
+                    val raw = replyBuf.toString()
+                    val cleaned = formatCaptionDisplay(raw)
+                    if (cleaned.isNotEmpty()) {
+                        captionCard.visibility = View.VISIBLE
+                        tvCaption.text = cleaned
+                        if (thinkBuf.isNotEmpty() && !thinkExpanded) {
+                            tvThinkToggle.text = "Thinking trace ▾"
+                        }
+                    } else if (raw.length >= 12) {
+                        captionCard.visibility = View.VISIBLE
+                        tvCaption.text = "[Blank tokens emitted — tap Stop and check Settings → Debug Log]"
                     }
-                    captionScroll.post { captionScroll.fullScroll(View.FOCUS_DOWN) }
+                    if (captionCard.visibility == View.VISIBLE) {
+                        clampCaptionHeight()
+                        captionScroll.post { captionScroll.fullScroll(View.FOCUS_DOWN) }
+                    }
                 }
             }
         }
@@ -763,7 +784,16 @@ class MainActivity : Activity() {
             val err = String(errorUtf8, Charsets.UTF_8)
             ui.post {
                 if (err.isNotEmpty() && !cancelled) {
-                    toast(err)
+                    if (err.contains("NaN") || err.contains("Vulkan") || err.contains("Debug Log") || err.contains("corrupt")) {
+                        android.app.AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                            .setTitle("Generation error")
+                            .setMessage(err)
+                            .setPositiveButton("Debug Log") { _, _ -> showDebugLogDialog() }
+                            .setNegativeButton("Close", null)
+                            .show()
+                    } else {
+                        toast(err)
+                    }
                 }
                 if (!audio.isPlaybackActive()) {
                     if (liveLoopActive.get()) {
@@ -823,6 +853,7 @@ class MainActivity : Activity() {
                     loadedKv = null
                     loadedUseGpu = false
                     loadedGpuLayers = 0
+                    loadedOffloadKqv = true
                     updateBadges()
                     android.app.AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                         .setTitle("Could not apply settings")
@@ -833,9 +864,11 @@ class MainActivity : Activity() {
                             cfg.nUbatch = 128
                             cfg.useGpu = false
                             cfg.nGpuLayers = 0
+                            cfg.offloadKqv = false
                             cfg.save(this@MainActivity)
                             loadModelAsync()
                         }
+                        .setNeutralButton("Debug Log") { _, _ -> showDebugLogDialog() }
                         .setNegativeButton("Close", null)
                         .show()
                 } else {
@@ -844,6 +877,7 @@ class MainActivity : Activity() {
                     loadedKv = requestedCfg.kvQuant
                     loadedUseGpu = caps.usingGpu
                     loadedGpuLayers = if (caps.usingGpu) requestedCfg.nGpuLayers else 0
+                    loadedOffloadKqv = caps.usingGpu && requestedCfg.offloadKqv
                     cfg.nCtx = caps.nCtx
                     cfg.save(this@MainActivity)
                     updateBadges()
@@ -886,11 +920,13 @@ class MainActivity : Activity() {
         val activeGpu = if (caps.loaded) loadedUseGpu else (cfg.useGpu && cfg.nGpuLayers > 0 && detectedGpu.isNotEmpty())
         val wantGpu = cfg.useGpu && cfg.nGpuLayers > 0 && (caps.gpuAvailable || detectedGpu.isNotEmpty())
         val wantLayers = if (wantGpu) cfg.nGpuLayers else 0
+        val wantOffloadKqv = wantGpu && cfg.offloadKqv
         val dirty = caps.loaded && (
             cfg.nCtx != loadedCtx ||
             cfg.kvQuant != loadedKv ||
             wantGpu != loadedUseGpu ||
-            (wantGpu && wantLayers != loadedGpuLayers)
+            (wantGpu && wantLayers != loadedGpuLayers) ||
+            (wantGpu && wantOffloadKqv != loadedOffloadKqv)
         )
         val backendTag = if (dirty) {
             if (wantGpu) "GPU" else "CPU"
@@ -916,6 +952,80 @@ class MainActivity : Activity() {
         tvStateLabel.text = label
     }
 
+    private fun formatCaptionDisplay(raw: String): String {
+        val trimmed = raw.trimStart('\n', '\r', ' ', '\t')
+        if (trimmed.isEmpty()) return ""
+        return trimmed.replace(Regex("\n{3,}"), "\n\n")
+    }
+
+    private fun clampCaptionHeight() {
+        val availW = captionScroll.width - captionScroll.paddingLeft - captionScroll.paddingRight
+        if (availW <= 0) {
+            captionScroll.post { clampCaptionHeight() }
+            return
+        }
+        val maxH = (resources.displayMetrics.heightPixels * 0.28f).toInt().coerceIn(dp(120), dp(240))
+        tvCaption.measure(
+            View.MeasureSpec.makeMeasureSpec(availW, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val targetH = tvCaption.measuredHeight.coerceAtMost(maxH)
+        val lp = captionScroll.layoutParams
+        if (lp.height != targetH) {
+            lp.height = targetH
+            captionScroll.layoutParams = lp
+        }
+    }
+
+    private fun showDebugLogDialog() {
+        val header = buildString {
+            appendLine("=== Aya v1.4.2 Debug Log ===")
+            appendLine("Device: ${Build.MODEL} (SDK ${Build.VERSION.SDK_INT})")
+            appendLine("Config: gpu=${cfg.useGpu} layers=${cfg.nGpuLayers} kvGpu=${cfg.offloadKqv} safeMode=${cfg.vulkanSafeMode} kv=${cfg.kvQuant.label} ctx=${cfg.nCtx} t=${cfg.nThreads}/${cfg.nThreadsBatch} mode=${cfg.appMode.label}")
+            appendLine("Model: ${File(cfg.modelPath).name} | mmproj=${File(cfg.mmprojPath).name.ifEmpty { "none" }}")
+            appendLine("Loaded: ${caps.loaded} usingGpu=${caps.usingGpu} gpuAvail=${caps.gpuAvailable} audioIn=${caps.hasAudioIn} audioOut=${caps.hasAudioOut} vis=${caps.hasVision} nCtx=${caps.nCtx}")
+            appendLine("HW: ${tvHwInfo.text}")
+            appendLine("--------------------------------")
+        }
+        val nativeLog = runCatching { engine.getDebugLog() }.getOrElse { "(failed to read native log: ${it.message})" }
+        val fullText = header + nativeLog
+
+        val tv = TextView(this).apply {
+            text = fullText
+            setTextColor(0xFFE6EDF3.toInt())
+            typeface = android.graphics.Typeface.MONOSPACE
+            textSize = 9.5f
+            setTextIsSelectable(true)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        val sv = ScrollView(this).apply {
+            setBackgroundColor(0xFF0D1117.toInt())
+            addView(tv)
+            post { fullScroll(View.FOCUS_DOWN) }
+        }
+        android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Engine Debug Log")
+            .setView(sv)
+            .setPositiveButton("Copy") { _, _ ->
+                val cm = getSystemService(android.content.ClipboardManager::class.java)
+                cm?.setPrimaryClip(android.content.ClipData.newPlainText("Aya Debug Log", fullText))
+                toast("Debug log copied")
+            }
+            .setNeutralButton("Share") { _, _ ->
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "Aya v1.4.2 Debug Log")
+                    putExtra(Intent.EXTRA_TEXT, fullText)
+                }
+                startActivity(Intent.createChooser(intent, "Share debug log"))
+            }
+            .setNegativeButton("Clear") { _, _ ->
+                runCatching { engine.clearDebugLog() }
+                toast("Debug log cleared")
+            }
+            .show()
+    }
+
     private fun clearCaptions() {
         replyBuf.setLength(0)
         thinkBuf.setLength(0)
@@ -924,6 +1034,9 @@ class MainActivity : Activity() {
         tvThinkBody.text = ""
         tvThinkBody.visibility = View.GONE
         tvThinkToggle.visibility = View.GONE
+        val lp = captionScroll.layoutParams
+        lp.height = LinearLayout.LayoutParams.WRAP_CONTENT
+        captionScroll.layoutParams = lp
         captionCard.visibility = View.GONE
     }
 
@@ -1239,6 +1352,28 @@ class MainActivity : Activity() {
                 cfg.save(this)
                 updateBadges()
             }
+            addSection("VULKAN DIAGNOSTICS / COMPATIBILITY")
+            addChipRow(listOf(
+                "KV on GPU: ${if (cfg.offloadKqv) "ON" else "OFF"}" to cfg.offloadKqv,
+                "Safe Mode: ${if (cfg.vulkanSafeMode) "ON" else "OFF"}" to cfg.vulkanSafeMode
+            )) { idx ->
+                if (idx == 0) {
+                    cfg.offloadKqv = !cfg.offloadKqv
+                    cfg.save(this)
+                    updateBadges()
+                } else {
+                    cfg.vulkanSafeMode = !cfg.vulkanSafeMode
+                    EngineConfig.commitVulkanSafeMode(this, cfg.vulkanSafeMode)
+                    toast(if (cfg.vulkanSafeMode) "Safe Mode ON — close & reopen app to apply" else "Safe Mode OFF — close & reopen app to apply")
+                }
+            }
+            val vkHint = TextView(this).apply {
+                text = "Safe Mode disables FP16, fusion, coopmat & integer dotprod on Vulkan (restart app after toggling). Tap Debug Log below to inspect logits/tokens."
+                setTextColor(getColor(R.color.text_muted))
+                textSize = 10.5f
+                setPadding(dp(4), dp(4), dp(4), dp(2))
+            }
+            tuningContainer.addView(vkHint)
         }
 
         // KV Cache Quantization (supports Q4_0 / Q8_0 / F16 with Flash Attn!)
@@ -1258,10 +1393,18 @@ class MainActivity : Activity() {
         }
         val wantGpuNow = cfg.useGpu && cfg.nGpuLayers > 0 && hasGpu
         val wantLayersNow = if (wantGpuNow) cfg.nGpuLayers else 0
-        if (caps.loaded && (cfg.nCtx != loadedCtx || cfg.kvQuant != loadedKv || wantGpuNow != loadedUseGpu || (wantGpuNow && wantLayersNow != loadedGpuLayers))) {
+        val wantKqvNow = wantGpuNow && cfg.offloadKqv
+        if (caps.loaded && (
+                cfg.nCtx != loadedCtx ||
+                cfg.kvQuant != loadedKv ||
+                wantGpuNow != loadedUseGpu ||
+                (wantGpuNow && wantLayersNow != loadedGpuLayers) ||
+                (wantGpuNow && wantKqvNow != loadedOffloadKqv)
+            )) {
             val hint = TextView(this).apply {
                 val b = if (wantGpuNow) "GPU" else "CPU"
-                text = "Tap Apply & Load below to switch ($b • ${cfg.kvQuant.label} • ${cfg.nCtx / 1024}K)"
+                val kvLoc = if (wantGpuNow && !cfg.offloadKqv) " • CPU-KV" else ""
+                text = "Tap Apply & Load below to switch ($b$kvLoc • ${cfg.kvQuant.label} • ${cfg.nCtx / 1024}K)"
                 setTextColor(getColor(R.color.accent_cyan))
                 textSize = 11f
                 setPadding(dp(4), dp(5), dp(4), dp(2))

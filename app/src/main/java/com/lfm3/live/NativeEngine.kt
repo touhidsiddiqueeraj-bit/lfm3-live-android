@@ -38,6 +38,9 @@ class NativeEngine {
     fun detectHardware(): String = nativeDetectHardware()
     fun detectGpu(): String = nativeDetectGpu()
     fun getRssMb(): Float = nativeGetRssMb()
+    fun setVulkanSafeMode(enabled: Boolean) = nativeSetVulkanSafeMode(enabled)
+    fun getDebugLog(): String = String(nativeGetDebugLog(), Charsets.UTF_8)
+    fun clearDebugLog() = nativeClearDebugLog()
 
     fun load(cfg: EngineConfig, progress: ProgressListener?): String {
         val raw = nativeLoad(
@@ -55,6 +58,7 @@ class NativeEngine {
             cfg.pollLevel,
             cfg.useGpu,
             cfg.nGpuLayers,
+            cfg.offloadKqv,
             progress
         )
         return String(raw, Charsets.UTF_8)
@@ -131,6 +135,9 @@ class NativeEngine {
     private external fun nativeDetectHardware(): String
     private external fun nativeDetectGpu(): String
     private external fun nativeGetRssMb(): Float
+    private external fun nativeSetVulkanSafeMode(enabled: Boolean)
+    private external fun nativeGetDebugLog(): ByteArray
+    private external fun nativeClearDebugLog()
     private external fun nativeLoad(
         modelPath: String, mmprojPath: String,
         nCtx: Int, nBatch: Int, nUbatch: Int,
@@ -138,6 +145,7 @@ class NativeEngine {
         kvType: Int, flashAttn: Boolean,
         useMmap: Boolean, pinCores: Boolean,
         pollLevel: Int, useGpu: Boolean, nGpuLayers: Int,
+        offloadKqv: Boolean,
         progressListener: ProgressListener?
     ): ByteArray
     private external fun nativeUnload()

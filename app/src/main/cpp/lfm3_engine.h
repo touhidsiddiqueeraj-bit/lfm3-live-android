@@ -36,6 +36,7 @@ struct LoadConfig {
     uint32_t    poll_level      = 100; // active spin-wait (pools pause when idle for 0% drain)
     bool        use_gpu         = true; // offload backbone layers to Vulkan GPU when available
     int32_t     n_gpu_layers    = 99;   // 99 = all layers on GPU
+    bool        offload_kqv     = true; // offload KV cache & Flash Attn ops to GPU when use_gpu is true
 };
 
 struct ModelCapabilities {
@@ -121,6 +122,9 @@ public:
     ModelCapabilities get_capabilities() const;
     TurnStats get_live_stats() const;
     static std::string detect_gpu_name();
+    static void set_vulkan_safe_mode(bool enabled);
+    static std::string get_debug_log();
+    static void clear_debug_log();
 
     void reset_conversation();
     void request_cancel();

@@ -50,6 +50,8 @@ data class EngineConfig(
     var pollLevel: Int = 100,
     var useGpu: Boolean = true,
     var nGpuLayers: Int = 99,
+    var offloadKqv: Boolean = true,
+    var vulkanSafeMode: Boolean = false,
     var appMode: AppMode = AppMode.LIVE_VOICE,
     var useSpeaker: Boolean = true, // true = loudspeaker (Gemini Live style), false = earpiece
     var handsFreeVad: Boolean = true,
@@ -95,6 +97,8 @@ data class EngineConfig(
             putInt("pollLevel", pollLevel)
             putBoolean("useGpu", useGpu)
             putInt("nGpuLayers", nGpuLayers)
+            putBoolean("offloadKqv", offloadKqv)
+            putBoolean("vulkanSafeMode", vulkanSafeMode)
             putInt("appMode", appMode.id)
             putBoolean("useSpeaker", useSpeaker)
             putBoolean("handsFreeVad", handsFreeVad)
@@ -137,6 +141,10 @@ data class EngineConfig(
         fun isGpuLoadPending(ctx: Context): Boolean =
             prefs(ctx).getBoolean("gpuLoadPending", false)
 
+        fun commitVulkanSafeMode(ctx: Context, enabled: Boolean) {
+            prefs(ctx).edit().putBoolean("vulkanSafeMode", enabled).commit()
+        }
+
         fun load(ctx: Context): EngineConfig {
             val sp = prefs(ctx)
             val kvId = sp.getInt("kvQuant", KvQuant.Q8_0.id)
@@ -158,6 +166,8 @@ data class EngineConfig(
                 pollLevel = sp.getInt("pollLevel", 100),
                 useGpu = sp.getBoolean("useGpu", true),
                 nGpuLayers = sp.getInt("nGpuLayers", 99),
+                offloadKqv = sp.getBoolean("offloadKqv", true),
+                vulkanSafeMode = sp.getBoolean("vulkanSafeMode", false),
                 appMode = AppMode.values().firstOrNull { it.id == modeId } ?: AppMode.LIVE_VOICE,
                 useSpeaker = sp.getBoolean("useSpeaker", true),
                 handsFreeVad = sp.getBoolean("handsFreeVad", true),

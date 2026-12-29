@@ -110,6 +110,22 @@ Java_com_lfm3_live_NativeEngine_nativeGetRssMb(JNIEnv * /*env*/, jobject /*thiz*
     return (jfloat) lfm3::CpuTopology::get_rss_mb();
 }
 
+JNIEXPORT void JNICALL
+Java_com_lfm3_live_NativeEngine_nativeSetVulkanSafeMode(JNIEnv * /*env*/, jobject /*thiz*/, jboolean enabled) {
+    lfm3::Lfm3Engine::set_vulkan_safe_mode(enabled == JNI_TRUE);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_lfm3_live_NativeEngine_nativeGetDebugLog(JNIEnv * env, jobject /*thiz*/) {
+    std::string log = lfm3::Lfm3Engine::get_debug_log();
+    return to_jbytes(env, log);
+}
+
+JNIEXPORT void JNICALL
+Java_com_lfm3_live_NativeEngine_nativeClearDebugLog(JNIEnv * /*env*/, jobject /*thiz*/) {
+    lfm3::Lfm3Engine::clear_debug_log();
+}
+
 JNIEXPORT jbyteArray JNICALL
 Java_com_lfm3_live_NativeEngine_nativeLoad(
         JNIEnv * env, jobject /*thiz*/,
@@ -119,6 +135,7 @@ Java_com_lfm3_live_NativeEngine_nativeLoad(
         jint kv_type, jboolean flash_attn,
         jboolean use_mmap, jboolean pin_cores,
         jint poll_level, jboolean use_gpu, jint n_gpu_layers,
+        jboolean offload_kqv,
         jobject progress_listener) {
 
     lfm3::LoadConfig cfg;
@@ -136,6 +153,7 @@ Java_com_lfm3_live_NativeEngine_nativeLoad(
     cfg.poll_level      = (uint32_t) (poll_level > 0 ? poll_level : 0);
     cfg.use_gpu         = use_gpu == JNI_TRUE;
     cfg.n_gpu_layers    = n_gpu_layers;
+    cfg.offload_kqv     = offload_kqv == JNI_TRUE;
 
     jmethodID prog_mid = nullptr;
     jclass prog_cls = nullptr;

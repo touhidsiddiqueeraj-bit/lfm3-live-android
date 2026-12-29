@@ -13,10 +13,15 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <random>
+#include <sstream>
 
 #define LOG_TAG "LFM3Voice"
 #define ALOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
@@ -61,6 +66,96 @@ std::string to_lower(std::string s) {
 std::mutex  g_err_mutex;
 std::string g_last_llama_err;
 
+std::mutex              g_dbg_mutex;
+std::deque<std::string> g_dbg_lines;
+constexpr size_t        kMaxDbgLines = 450;
+const Clock::time_point g_dbg_epoch  = Clock::now();
+std::atomic<bool>       g_vulkan_safe_mode{false};
+std::atomic<bool>       g_backend_inited{false};
+
+std::string dbg_timestamp() {
+    const double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - g_dbg_epoch).count();
+    const int64_t ms_int = (int64_t) std::max(0.0, total_ms);
+    const int64_t min = (ms_int / 60000) % 100;
+    const int64_t sec = (ms_int / 1000) % 60;
+    const int64_t ms  = ms_int % 1000;
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%02lld:%02lld.%03lld", (long long) min, (long long) sec, (long long) ms);
+    return buf;
+}
+
+void dbg_append(const char * tag, const std::string & msg) {
+    if (msg.empty()) return;
+    std::string clean = msg;
+    while (!clean.empty() && (clean.back() == '\n' || clean.back() == '\r')) clean.pop_back();
+    if (clean.empty()) return;
+    // Split multi-line strings so ring buffer trimming stays neat
+    size_t start = 0;
+    const std::string ts = dbg_timestamp();
+    std::lock_guard<std::mutex> lk(g_dbg_mutex);
+    while (start <= clean.size()) {
+        size_t nl = clean.find('\n', start);
+        std::string part = (nl == std::string::npos) ? clean.substr(start) : clean.substr(start, nl - start);
+        if (!part.empty() && part.back() == '\r') part.pop_back();
+        if (!part.empty()) {
+            if (part.size() > 360) part.resize(360);
+            g_dbg_lines.push_back("[" + ts + "] [" + tag + "] " + part);
+            while (g_dbg_lines.size() > kMaxDbgLines) {
+                g_dbg_lines.pop_front();
+            }
+        }
+        if (nl == std::string::npos) break;
+        start = nl + 1;
+    }
+}
+
+void dbg_logf(int prio, const char * fmt, ...) {
+    char buf[1024];
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    __android_log_write(prio, LOG_TAG, buf);
+    const char * tag = (prio >= ANDROID_LOG_ERROR) ? "ERR" : (prio == ANDROID_LOG_WARN ? "WRN" : "ENG");
+    dbg_append(tag, buf);
+}
+
+std::string escape_bytes(const std::string & s, size_t max_len = 64) {
+    std::string out;
+    out.reserve(std::min(s.size(), max_len) * 2);
+    size_t lim = std::min(s.size(), max_len);
+    for (size_t i = 0; i < lim; i++) {
+        unsigned char c = (unsigned char) s[i];
+        if (c == '\n')      out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '"')  out += "\\\"";
+        else if (c >= 0x20 && c < 0x7F) out += (char) c;
+        else {
+            char hx[8];
+            std::snprintf(hx, sizeof(hx), "\\x%02x", c);
+            out += hx;
+        }
+    }
+    if (s.size() > max_len) out += "...";
+    return out;
+}
+
+bool info_line_interesting(const std::string & raw) {
+    std::string l = to_lower(raw);
+    static const char * kKeys[] = {
+        "vulkan", "adreno", "offload", "layer", "flash", "kv", "alloc",
+        "buffer", "pipeline", "error", "fail", "fallback", "lfm", "audio",
+        "codec", "gen_audio", "coopmat", "subgroup", "f16", "device",
+        "mtmd", "graph", "shader", "oom", "nan", "inf"
+    };
+    for (const char * k : kKeys) {
+        if (l.find(k) != std::string::npos) return true;
+    }
+    return false;
+}
+
 void clear_last_llama_err() {
     std::lock_guard<std::mutex> lk(g_err_mutex);
     g_last_llama_err.clear();
@@ -76,14 +171,41 @@ void ggml_android_log(enum ggml_log_level level, const char * text, void * /*use
     int prio = ANDROID_LOG_DEBUG;
     if (level == GGML_LOG_LEVEL_ERROR) {
         prio = ANDROID_LOG_ERROR;
-        std::lock_guard<std::mutex> lk(g_err_mutex);
         std::string s(text);
         while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
-        if (!s.empty()) g_last_llama_err = s;
-    } else if (level == GGML_LOG_LEVEL_WARN) prio = ANDROID_LOG_WARN;
-    else if (level == GGML_LOG_LEVEL_INFO) prio = ANDROID_LOG_INFO;
-    else return; // silence spammy DEBUG logs for speed
+        if (!s.empty()) {
+            std::lock_guard<std::mutex> lk(g_err_mutex);
+            g_last_llama_err = s;
+        }
+        dbg_append("LLAMA-ERR", text);
+    } else if (level == GGML_LOG_LEVEL_WARN) {
+        prio = ANDROID_LOG_WARN;
+        dbg_append("LLAMA-WRN", text);
+    } else if (level == GGML_LOG_LEVEL_INFO) {
+        prio = ANDROID_LOG_INFO;
+        std::string s(text);
+        if (info_line_interesting(s)) {
+            dbg_append("LLAMA", s);
+        }
+    } else {
+        return; // silence spammy DEBUG logs for speed
+    }
     __android_log_write(prio, "llama.cpp", text);
+}
+
+void apply_vulkan_env(bool safe_mode) {
+    static const char * kVars[] = {
+        "GGML_VK_DISABLE_F16",
+        "GGML_VK_DISABLE_FUSION",
+        "GGML_VK_DISABLE_GRAPH_OPTIMIZE",
+        "GGML_VK_DISABLE_COOPMAT",
+        "GGML_VK_DISABLE_COOPMAT2",
+        "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT"
+    };
+    for (const char * v : kVars) {
+        if (safe_mode) setenv(v, "1", 1);
+        else unsetenv(v);
+    }
 }
 
 // Streaming splitter for <think>...</think> blocks
@@ -642,6 +764,53 @@ struct Lfm3Engine::Impl {
         int32_t prefill_tokens = 0;
         const auto prefill_start = Clock::now();
 
+        const char * mode_str = use_gen_audio ? "voice_mixed" : (use_pipeline_text ? "pipe_text" : "plain_text");
+        const int32_t n_embd = llama_model_n_embd(model);
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+
+        // Helper to inspect float vectors (only called once per turn on start/step-0)
+        auto check_vec_health = [](const float * v, int32_t n, int32_t & n_nan, int32_t & n_inf, int32_t & n_zero, float & vmin, float & vmax) {
+            n_nan = n_inf = n_zero = 0;
+            vmin = 1e30f;
+            vmax = -1e30f;
+            if (!v || n <= 0) return;
+            for (int32_t i = 0; i < n; i++) {
+                float x = v[i];
+                if (std::isnan(x)) { n_nan++; continue; }
+                if (std::isinf(x)) { n_inf++; continue; }
+                if (x == 0.0f) n_zero++;
+                if (x < vmin) vmin = x;
+                if (x > vmax) vmax = x;
+            }
+        };
+
+        auto token_piece_raw = [&](llama_token tok) -> std::string {
+            if (tok < 0 || tok >= n_vocab) return "<oob>";
+            char buf[64];
+            int n = llama_token_to_piece(vocab, tok, buf, sizeof(buf), 0, true);
+            if (n > 0) return escape_bytes(std::string(buf, (size_t) n), 24);
+            return "";
+        };
+
+        auto abort_turn = [&](const std::string & msg) {
+            dbg_logf(ANDROID_LOG_ERROR, "TURN ABORT: %s", msg.c_str());
+            if (use_gen_audio || use_pipeline_text) {
+                n_past = llama_memory_seq_pos_max(llama_get_memory(lctx), 0) + 1;
+            }
+            need_assistant_footer = true;
+            turn_open = false;
+            n_turns++;
+            if (cb.on_done) cb.on_done(false, msg);
+        };
+
+        dbg_logf(ANDROID_LOG_INFO,
+                 "TURN START mode=%s n_past=%d/%d gpu=%d kv_gpu=%d kv=%d fa=%d safe=%d open=\"%s\"",
+                 mode_str, n_past, cfg.n_ctx, caps.using_gpu ? 1 : 0,
+                 (caps.using_gpu && cfg.offload_kqv) ? 1 : 0,
+                 (int) cfg.kv_type, cfg.flash_attn ? 1 : 0,
+                 g_vulkan_safe_mode.load() ? 1 : 0,
+                 escape_bytes(assistant_open, 48).c_str());
+
         if (use_gen_audio || use_pipeline_text) {
             llama_set_embeddings(lctx, true);
             mtmd_helper::gen_audio::inp inp;
@@ -656,7 +825,7 @@ struct Lfm3Engine::Impl {
             inp.data.temp     = params.audio_temp; // < 0 uses model GGUF default!
 
             if (gen.set_input(inp.get()) != 0) {
-                if (cb.on_done) cb.on_done(false, "Failed to initialize LFM3 audio generation pipeline");
+                abort_turn("Failed to initialize LFM3 audio generation pipeline");
                 return;
             }
             biases = gen.logit_bias();
@@ -665,7 +834,12 @@ struct Lfm3Engine::Impl {
                 rem = gen.step_prompt(llama_n_batch(lctx));
             }
             if (rem < 0) {
-                if (cb.on_done) cb.on_done(cancel_requested.load(), cancel_requested.load() ? "" : "Prompt decode failed");
+                if (cancel_requested.load()) {
+                    if (cb.on_done) cb.on_done(true, "");
+                } else {
+                    std::string last = get_last_llama_err();
+                    abort_turn("Prompt decode failed" + (last.empty() ? "" : " (" + last + ")"));
+                }
                 return;
             }
             if (cancel_requested.load()) {
@@ -679,9 +853,22 @@ struct Lfm3Engine::Impl {
             prefill_tokens = (int32_t) tokenize_str(vocab, assistant_open, true).size() + (use_gen_audio ? 1 : 0);
             const float * h = llama_get_embeddings_ith(lctx, -1);
             if (h) {
-                h_state.assign(h, h + llama_model_n_embd(model));
+                h_state.assign(h, h + n_embd);
+                int32_t hn = 0, hi = 0, hz = 0; float hmin = 0, hmax = 0;
+                check_vec_health(h_state.data(), n_embd, hn, hi, hz, hmin, hmax);
+                dbg_logf(hn > 0 || hi > 0 ? ANDROID_LOG_ERROR : ANDROID_LOG_INFO,
+                         "h_state n=%d nan=%d inf=%d zero=%d min=%.4f max=%.4f biases=%zu next_txt=%d",
+                         n_embd, hn, hi, hz, hmin, hmax, biases.size(), gen.next_is_text() ? 1 : 0);
+                if (hn > 0 || hi > 0) {
+                    abort_turn(caps.using_gpu
+                        ? "GPU produced NaN/Inf embeddings. Check Debug Log, or try KV on GPU OFF / Vulkan Safe Mode / CPU."
+                        : "Engine produced NaN/Inf embeddings. Check Debug Log.");
+                    return;
+                }
             } else {
-                h_state.assign((size_t) llama_model_n_embd(model), 0.0f);
+                h_state.assign((size_t) n_embd, 0.0f);
+                dbg_logf(ANDROID_LOG_WARN, "h_state NULL from llama_get_embeddings_ith(-1), filled zeros; biases=%zu next_txt=%d",
+                         biases.size(), gen.next_is_text() ? 1 : 0);
             }
         } else {
             llama_set_embeddings(lctx, false);
@@ -704,19 +891,92 @@ struct Lfm3Engine::Impl {
 
         const auto gen_start = Clock::now();
         bool got_first_audio = false;
+        bool checked_first_logits = false;
         int32_t n_decoded = 0;
+        int32_t n_ctrl_skipped = 0;
+        int32_t n_empty_piece = 0;
+        int32_t n_ws_only = 0;
+        int32_t n_vis_chars = 0;
+        int32_t audio_chunks = 0;
+        int64_t audio_samples_total = 0;
+        int32_t audio_nonfinite = 0;
+        int32_t trace_count = 0;
+        std::string tok_trace;
+
         int32_t max_steps = params.max_tokens > 0 ? params.max_tokens : 512;
         if (use_gen_audio) {
             // Audio frames take 12 slots per 6 text tokens, so expand step budget automatically
             max_steps = std::max(max_steps, 1200);
         }
 
+        auto inspect_first_logits = [&]() -> bool {
+            if (checked_first_logits) return true;
+            checked_first_logits = true;
+            const float * logits = llama_get_logits_ith(lctx, -1);
+            if (!logits) {
+                dbg_logf(ANDROID_LOG_WARN, "step0 logits pointer is NULL (n_vocab=%d)", n_vocab);
+                return true;
+            }
+            int32_t ln = 0, li = 0, lz = 0;
+            float lmin = 0.0f, lmax = 0.0f;
+            check_vec_health(logits, n_vocab, ln, li, lz, lmin, lmax);
+            int32_t top_id[3] = {-1, -1, -1};
+            float   top_v[3]  = {-1e30f, -1e30f, -1e30f};
+            for (int32_t i = 0; i < n_vocab; i++) {
+                float x = logits[i];
+                if (!std::isfinite(x)) continue;
+                if (x > top_v[0]) {
+                    top_v[2] = top_v[1]; top_id[2] = top_id[1];
+                    top_v[1] = top_v[0]; top_id[1] = top_id[0];
+                    top_v[0] = x;        top_id[0] = i;
+                } else if (x > top_v[1]) {
+                    top_v[2] = top_v[1]; top_id[2] = top_id[1];
+                    top_v[1] = x;        top_id[1] = i;
+                } else if (x > top_v[2]) {
+                    top_v[2] = x;        top_id[2] = i;
+                }
+            }
+            dbg_logf((ln > 0 || li > 0 || lmin == lmax) ? ANDROID_LOG_ERROR : ANDROID_LOG_INFO,
+                     "logits0 n=%d nan=%d inf=%d zero=%d min=%.3f max=%.3f top=[%d:%.2f\"%s\", %d:%.2f\"%s\", %d:%.2f\"%s\"]",
+                     n_vocab, ln, li, lz, lmin, lmax,
+                     top_id[0], top_v[0], token_piece_raw(top_id[0]).c_str(),
+                     top_id[1], top_v[1], token_piece_raw(top_id[1]).c_str(),
+                     top_id[2], top_v[2], token_piece_raw(top_id[2]).c_str());
+            if (ln > 0 || li > 0 || (ln + li == 0 && lmin == lmax)) {
+                err = caps.using_gpu
+                    ? "Vulkan produced NaN/corrupt logits on this GPU. Check Debug Log or try KV on GPU OFF / Safe Mode / CPU."
+                    : "Model produced NaN/corrupt logits. Check Debug Log.";
+                return false;
+            }
+            return true;
+        };
+
+        auto trace_tok = [&](int32_t step, llama_token tok, bool nxt_txt, const std::string & piece, bool is_ctrl, bool is_eog) {
+            if (trace_count >= 24) return;
+            char item[96];
+            std::snprintf(item, sizeof(item), "#%d:%d(%s%s%s\"%s\") ",
+                          step, (int) tok,
+                          is_ctrl ? "C" : "",
+                          is_eog ? "E" : "",
+                          nxt_txt ? "" : "A",
+                          escape_bytes(piece, 12).c_str());
+            tok_trace += item;
+            trace_count++;
+            if (trace_count == 12 || trace_count == 24) {
+                dbg_logf(ANDROID_LOG_INFO, "toks: %s", tok_trace.c_str());
+                tok_trace.clear();
+            }
+        };
+
         bool cancelled = false;
         bool stop = false;
-        std::string text_accum;
 
         llama_token sampled = LLAMA_TOKEN_NULL;
         if (!(use_gen_audio || use_pipeline_text) || gen.next_is_text()) {
+            if (!inspect_first_logits()) {
+                abort_turn(err);
+                return;
+            }
             sampled = llama_sampler_sample(smpl.get(), lctx, -1);
             llama_sampler_accept(smpl.get(), sampled);
         }
@@ -729,29 +989,60 @@ struct Lfm3Engine::Impl {
 
             if (use_gen_audio || use_pipeline_text) {
                 const float * h_next = nullptr;
-                if (gen.step_gen(sampled, h_state.data(), &h_next, &stop) != 0) {
+                int sg_rc = gen.step_gen(sampled, h_state.data(), &h_next, &stop);
+                if (sg_rc != 0) {
                     if (cancel_requested.load()) {
                         cancelled = true;
                         break;
                     }
-                    err = "Audio/text step failed";
+                    std::string last = get_last_llama_err();
+                    err = "Audio/text step failed (rc=" + std::to_string(sg_rc) + ")" + (last.empty() ? "" : ": " + last);
                     break;
                 }
-                if (sampled != LLAMA_TOKEN_NULL && !stop) {
+                if (sampled != LLAMA_TOKEN_NULL) {
+                    bool is_ctrl = llama_vocab_is_control(vocab, sampled);
+                    bool is_eog  = llama_vocab_is_eog(vocab, sampled);
                     std::string p = token_to_piece(vocab, sampled);
-                    if (!p.empty()) {
+                    trace_tok(n_decoded, sampled, gen.next_is_text(), p.empty() ? token_piece_raw(sampled) : p, is_ctrl, is_eog);
+                    if (is_ctrl) n_ctrl_skipped++;
+                    else if (p.empty()) n_empty_piece++;
+                    else {
+                        bool any_vis = false;
+                        for (unsigned char c : p) {
+                            if (c > 0x20) { any_vis = true; break; }
+                        }
+                        if (any_vis) n_vis_chars += (int32_t) p.size();
+                        else n_ws_only++;
+                    }
+                    if (!stop && !p.empty()) {
                         think_parser.push(p, cb.on_text);
                     }
+                } else if (trace_count < 24) {
+                    trace_tok(n_decoded, -1, gen.next_is_text(), "NULL", false, false);
                 }
                 if (h_next) {
-                    h_state.assign(h_next, h_next + llama_model_n_embd(model));
+                    h_state.assign(h_next, h_next + n_embd);
                 }
             } else {
-                if (llama_vocab_is_eog(vocab, sampled)) {
+                bool is_ctrl = llama_vocab_is_control(vocab, sampled);
+                bool is_eog  = llama_vocab_is_eog(vocab, sampled);
+                if (is_eog) {
+                    trace_tok(n_decoded, sampled, true, token_piece_raw(sampled), is_ctrl, true);
                     stop = true;
                     break;
                 }
                 std::string p = token_to_piece(vocab, sampled);
+                trace_tok(n_decoded, sampled, true, p.empty() ? token_piece_raw(sampled) : p, is_ctrl, false);
+                if (is_ctrl) n_ctrl_skipped++;
+                else if (p.empty()) n_empty_piece++;
+                else {
+                    bool any_vis = false;
+                    for (unsigned char c : p) {
+                        if (c > 0x20) { any_vis = true; break; }
+                    }
+                    if (any_vis) n_vis_chars += (int32_t) p.size();
+                    else n_ws_only++;
+                }
                 if (!p.empty()) {
                     think_parser.push(p, cb.on_text);
                 }
@@ -777,12 +1068,21 @@ struct Lfm3Engine::Impl {
                 size_t data_len = 0;
                 int64_t n_samples = 0;
                 if (gen.get_output(&out_rate, &data, &data_len, &n_samples) == 0 && data_len > 0 && n_samples > 0) {
+                    const float * pcm = reinterpret_cast<const float *>(data);
+                    for (int64_t i = 0; i < n_samples; i++) {
+                        if (!std::isfinite(pcm[i])) {
+                            audio_nonfinite++;
+                            break;
+                        }
+                    }
+                    audio_chunks++;
+                    audio_samples_total += n_samples;
                     if (!got_first_audio) {
                         got_first_audio = true;
                         stats.ttfa_ms = (float) ms_since(turn_start);
                     }
                     if (cb.on_audio && !cancel_requested.load()) {
-                        cb.on_audio(reinterpret_cast<const float *>(data), (int32_t) n_samples, out_rate);
+                        cb.on_audio(pcm, (int32_t) n_samples, out_rate);
                     }
                 }
             }
@@ -792,6 +1092,9 @@ struct Lfm3Engine::Impl {
             // Sample next token if the pipeline expects a text token
             if (use_gen_audio || use_pipeline_text) {
                 if (gen.next_is_text()) {
+                    if (!checked_first_logits && !inspect_first_logits()) {
+                        break;
+                    }
                     sampled = llama_sampler_sample(smpl.get(), lctx, -1);
                     llama_sampler_accept(smpl.get(), sampled);
                 } else {
@@ -816,6 +1119,10 @@ struct Lfm3Engine::Impl {
             }
         }
 
+        if (!tok_trace.empty()) {
+            dbg_logf(ANDROID_LOG_INFO, "toks: %s", tok_trace.c_str());
+        }
+
         think_parser.flush(cb.on_text);
 
         if (use_gen_audio || use_pipeline_text) {
@@ -831,6 +1138,15 @@ struct Lfm3Engine::Impl {
         stats.n_past = n_past;
         stats.n_ctx = cfg.n_ctx;
         stats.rss_mb = (float) CpuTopology::get_rss_mb();
+
+        dbg_logf(err.empty() ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR,
+                 "TURN END steps=%d/%d stop=%d cancel=%d %.1ftok/s pre=%.1f ttfa=%.0fms vis_bytes=%d ws=%d ctrl=%d empty=%d audio=%dch/%llds(nf=%d) err=\"%s\"",
+                 n_decoded, max_steps, stop ? 1 : 0, cancelled ? 1 : 0,
+                 stats.decode_tok_s, stats.prefill_tok_s, stats.ttfa_ms,
+                 n_vis_chars, n_ws_only, n_ctrl_skipped, n_empty_piece,
+                 audio_chunks, (long long) audio_samples_total, audio_nonfinite,
+                 err.c_str());
+
         if (cb.on_stats) cb.on_stats(stats);
         if (cb.on_done)  cb.on_done(cancelled, err);
     }
@@ -846,14 +1162,18 @@ std::once_flag g_backend_init_once;
 
 void ensure_backend_init() {
     std::call_once(g_backend_init_once, []() {
+        const bool safe = g_vulkan_safe_mode.load();
+        apply_vulkan_env(safe);
         llama_log_set(ggml_android_log, nullptr);
         mtmd_helper_log_set(ggml_android_log, nullptr);
+        dbg_logf(ANDROID_LOG_INFO, "llama_backend_init (vulkan_safe_mode=%d)", safe ? 1 : 0);
         try {
             llama_backend_init();
+            g_backend_inited.store(true);
         } catch (const std::exception & e) {
-            ALOGE("llama_backend_init exception: %s", e.what());
+            dbg_logf(ANDROID_LOG_ERROR, "llama_backend_init exception: %s", e.what());
         } catch (...) {
-            ALOGE("llama_backend_init unknown exception");
+            dbg_logf(ANDROID_LOG_ERROR, "llama_backend_init unknown exception");
         }
     });
 }
@@ -942,21 +1262,25 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
     impl_->cfg = effective;
     impl_->cancel_requested.store(false);
 
-    ALOGI("Loading Aya/LFM3 model (reuse=%d gpu=%d/%d [%s]): %s (mmproj: %s) ctx=%d batch=%d/%d kv=%d fa=%d t=%d/%d cpu=[%s]",
-          reuse_weights ? 1 : 0, want_gpu ? 1 : 0, effective.n_gpu_layers,
-          gpu_available ? gpu_name.c_str() : "none",
-          effective.model_path.c_str(), effective.mmproj_path.c_str(),
-          effective.n_ctx, effective.n_batch, effective.n_ubatch,
-          (int) effective.kv_type, effective.flash_attn ? 1 : 0,
-          effective.n_threads, effective.n_threads_batch,
-          impl_->topo.summary.c_str());
+    dbg_logf(ANDROID_LOG_INFO,
+             "Loading Aya/LFM3 (reuse=%d gpu=%d/%d kv_gpu=%d safe=%d [%s]): %s (mmproj: %s) ctx=%d batch=%d/%d kv=%d fa=%d t=%d/%d cpu=[%s]",
+             reuse_weights ? 1 : 0, want_gpu ? 1 : 0, effective.n_gpu_layers,
+             (want_gpu && effective.offload_kqv) ? 1 : 0,
+             g_vulkan_safe_mode.load() ? 1 : 0,
+             gpu_available ? gpu_name.c_str() : "none",
+             effective.model_path.c_str(), effective.mmproj_path.c_str(),
+             effective.n_ctx, effective.n_batch, effective.n_ubatch,
+             (int) effective.kv_type, effective.flash_attn ? 1 : 0,
+             effective.n_threads, effective.n_threads_batch,
+             impl_->topo.summary.c_str());
 
     auto load_backbone = [&](bool try_gpu) -> bool {
         try {
             llama_model_params mparams = llama_model_default_params();
             mparams.n_gpu_layers    = try_gpu ? effective.n_gpu_layers : 0;
             mparams.load_mode       = effective.use_mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
-            mparams.use_extra_bufts = true;
+            // Avoid CPU KleidiAI extra buffer types hijacking/interfering with Vulkan GPU tensors.
+            mparams.use_extra_bufts = !try_gpu;
             mparams.check_tensors   = false;
 
             LoadProgressState prog_model{ progress_cb, 0.0f, effective.mmproj_path.empty() ? 0.90f : 0.65f };
@@ -966,13 +1290,13 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
             impl_->model = llama_model_load_from_file(effective.model_path.c_str(), mparams);
             return impl_->model != nullptr;
         } catch (const std::exception & e) {
-            ALOGE("load_backbone exception (gpu=%d): %s", try_gpu ? 1 : 0, e.what());
+            dbg_logf(ANDROID_LOG_ERROR, "load_backbone exception (gpu=%d): %s", try_gpu ? 1 : 0, e.what());
             std::lock_guard<std::mutex> lk(g_err_mutex);
             g_last_llama_err = e.what();
             impl_->model = nullptr;
             return false;
         } catch (...) {
-            ALOGE("load_backbone unknown exception (gpu=%d)", try_gpu ? 1 : 0);
+            dbg_logf(ANDROID_LOG_ERROR, "load_backbone unknown exception (gpu=%d)", try_gpu ? 1 : 0);
             std::lock_guard<std::mutex> lk(g_err_mutex);
             g_last_llama_err = "Unknown native exception while loading model";
             impl_->model = nullptr;
@@ -985,11 +1309,12 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
         if (!load_backbone(want_gpu)) {
             std::string detail = get_last_llama_err();
             if (want_gpu) {
-                ALOGW("GPU load failed (%s); falling back to CPU + KleidiAI", detail.c_str());
+                dbg_logf(ANDROID_LOG_WARN, "GPU load failed (%s); falling back to CPU + KleidiAI", detail.c_str());
                 clear_last_llama_err();
                 want_gpu = false;
                 effective.use_gpu = false;
                 effective.n_gpu_layers = 0;
+                effective.offload_kqv = false;
                 impl_->cfg = effective;
                 gpu_note = "Vulkan GPU load failed; fell back to CPU." + (detail.empty() ? "" : " (" + detail + ")");
                 if (!load_backbone(false)) {
@@ -1042,12 +1367,12 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
             try {
                 return llama_init_from_model(impl_->model, p);
             } catch (const std::exception & e) {
-                ALOGE("llama_init_from_model exception (gpu_kv=%d): %s", use_gpu_kv ? 1 : 0, e.what());
+                dbg_logf(ANDROID_LOG_ERROR, "llama_init_from_model exception (gpu_kv=%d): %s", use_gpu_kv ? 1 : 0, e.what());
                 std::lock_guard<std::mutex> lk(g_err_mutex);
                 g_last_llama_err = e.what();
                 return nullptr;
             } catch (...) {
-                ALOGE("llama_init_from_model unknown exception (gpu_kv=%d)", use_gpu_kv ? 1 : 0);
+                dbg_logf(ANDROID_LOG_ERROR, "llama_init_from_model unknown exception (gpu_kv=%d)", use_gpu_kv ? 1 : 0);
                 std::lock_guard<std::mutex> lk(g_err_mutex);
                 g_last_llama_err = "Unknown native exception while creating context";
                 return nullptr;
@@ -1056,7 +1381,7 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
         out_cparams = make_cparams(effective.n_ubatch, use_gpu_kv);
         impl_->lctx = safe_init(out_cparams);
         if (!impl_->lctx && effective.n_ubatch > 128) {
-            ALOGW("llama_init_from_model failed at ubatch=%d (gpu_kv=%d), retrying ubatch=128", effective.n_ubatch, use_gpu_kv ? 1 : 0);
+            dbg_logf(ANDROID_LOG_WARN, "llama_init_from_model failed at ubatch=%d (gpu_kv=%d), retrying ubatch=128", effective.n_ubatch, use_gpu_kv ? 1 : 0);
             clear_last_llama_err();
             effective.n_ubatch = 128;
             impl_->cfg.n_ubatch = 128;
@@ -1064,7 +1389,7 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
             impl_->lctx = safe_init(out_cparams);
         }
         if (!impl_->lctx && effective.n_ubatch > 64) {
-            ALOGW("llama_init_from_model failed at ubatch=128 (gpu_kv=%d), retrying ubatch=64", use_gpu_kv ? 1 : 0);
+            dbg_logf(ANDROID_LOG_WARN, "llama_init_from_model failed at ubatch=128 (gpu_kv=%d), retrying ubatch=64", use_gpu_kv ? 1 : 0);
             clear_last_llama_err();
             effective.n_ubatch = 64;
             impl_->cfg.n_ubatch = 64;
@@ -1075,9 +1400,20 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
     };
 
     llama_context_params cparams{};
-    if (!try_init_ctx(want_gpu, cparams) && want_gpu) {
+    bool try_gpu_kv = want_gpu && effective.offload_kqv;
+    if (!try_init_ctx(try_gpu_kv, cparams) && try_gpu_kv) {
+        std::string kv_err = get_last_llama_err();
+        dbg_logf(ANDROID_LOG_WARN, "GPU KV init failed (%s); retrying with CPU KV (offload_kqv=false)", kv_err.c_str());
+        clear_last_llama_err();
+        effective.offload_kqv = false;
+        impl_->cfg.offload_kqv = false;
+        try_gpu_kv = false;
+        gpu_note = "GPU KV init failed; using CPU KV cache.";
+        try_init_ctx(false, cparams);
+    }
+    if (!impl_->lctx && want_gpu) {
         std::string gpu_err = get_last_llama_err();
-        ALOGW("Vulkan context init failed (%s); retrying full CPU fallback", gpu_err.c_str());
+        dbg_logf(ANDROID_LOG_WARN, "Vulkan context init failed (%s); retrying full CPU fallback", gpu_err.c_str());
         clear_last_llama_err();
         // Reload weights cleanly on CPU to avoid leaving GPU buffers active
         if (impl_->model) {
@@ -1088,6 +1424,7 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
         want_gpu = false;
         effective.use_gpu = false;
         effective.n_gpu_layers = 0;
+        effective.offload_kqv = false;
         impl_->cfg = effective;
         gpu_note = "Vulkan init failed; fell back to CPU." + (gpu_err.empty() ? "" : " (" + gpu_err + ")");
         if (load_backbone(false)) {
@@ -1101,6 +1438,7 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
               std::string(effective.kv_type == KvCacheType::Q4_0 ? "Q4_0" :
                           effective.kv_type == KvCacheType::Q8_0 ? "Q8_0" : "F16") + " KV." +
               (detail.empty() ? " Try Q4_0 KV cache or smaller context." : " (" + detail + ")");
+        dbg_logf(ANDROID_LOG_ERROR, "Context alloc failed: %s", err.c_str());
         if (!reuse_weights && impl_->model) {
             llama_model_free(impl_->model);
             impl_->model = nullptr;
@@ -1136,12 +1474,14 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
             impl_->mctx = mtmd_init_from_file(effective.mmproj_path.c_str(), impl_->model, mtp);
         }
         if (!impl_->mctx) {
-            ALOGW("mmproj failed to load; continuing in text-only mode");
+            dbg_logf(ANDROID_LOG_WARN, "mmproj failed to load; continuing in text-only mode");
             err = "Warning: mmproj failed to load (" + effective.mmproj_path + "). Check matching quant/model.";
         } else {
             auto ginfo = mtmd_gen_audio_get_info(impl_->mctx);
             if (ginfo.type != MTMD_GEN_AUDIO_TYPE_NONE) {
                 impl_->gen.init(impl_->lctx, impl_->mctx);
+                dbg_logf(ANDROID_LOG_INFO, "mtmd gen_audio init type=%d rate=%d valid=%d",
+                         (int) ginfo.type, ginfo.sample_rate, impl_->gen.valid() ? 1 : 0);
             }
         }
     }
@@ -1190,13 +1530,18 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
     impl_->loaded.store(true);
 
     if (progress_cb) progress_cb(1.0f);
-    ALOGI("Loaded OK: desc=%s gpu=%d(%s) ctx=%d/%d ubatch=%d kv=%d audio_in=%d(%dHz) audio_out=%d(%dHz) think=%d omni=%d rss=%.1fMB simd=[%s]",
-          caps.model_desc.c_str(), caps.using_gpu ? 1 : 0,
-          caps.gpu_name.empty() ? "none" : caps.gpu_name.c_str(),
-          caps.n_ctx, caps.n_ctx_train, effective.n_ubatch, (int) effective.kv_type,
-          caps.has_audio_in, caps.audio_in_rate,
-          caps.has_audio_out, caps.audio_out_rate, caps.supports_thinking,
-          caps.is_omni, CpuTopology::get_rss_mb(), caps.simd_info.c_str());
+    dbg_logf(ANDROID_LOG_INFO,
+             "Loaded OK: desc=%s gpu=%d(%s) kv_gpu=%d safe=%d ctx=%d/%d ubatch=%d kv=%d fa=%d audio_in=%d(%dHz) audio_out=%d(%dHz) vis=%d think=%d omni=%d rss=%.1fMB simd=[%s]",
+             caps.model_desc.c_str(), caps.using_gpu ? 1 : 0,
+             caps.gpu_name.empty() ? "none" : caps.gpu_name.c_str(),
+             (caps.using_gpu && effective.offload_kqv) ? 1 : 0,
+             g_vulkan_safe_mode.load() ? 1 : 0,
+             caps.n_ctx, caps.n_ctx_train, effective.n_ubatch, (int) effective.kv_type,
+             effective.flash_attn ? 1 : 0,
+             caps.has_audio_in, caps.audio_in_rate,
+             caps.has_audio_out, caps.audio_out_rate,
+             caps.has_vision, caps.supports_thinking,
+             caps.is_omni, CpuTopology::get_rss_mb(), caps.simd_info.c_str());
     return true;
 }
 
@@ -1217,11 +1562,40 @@ std::string Lfm3Engine::detect_gpu_name() {
             }
         }
     } catch (const std::exception & e) {
-        ALOGW("detect_gpu_name exception: %s", e.what());
+        dbg_logf(ANDROID_LOG_WARN, "detect_gpu_name exception: %s", e.what());
     } catch (...) {
-        ALOGW("detect_gpu_name unknown exception");
+        dbg_logf(ANDROID_LOG_WARN, "detect_gpu_name unknown exception");
     }
     return "";
+}
+
+void Lfm3Engine::set_vulkan_safe_mode(bool enabled) {
+    g_vulkan_safe_mode.store(enabled);
+    if (!g_backend_inited.load()) {
+        apply_vulkan_env(enabled);
+        dbg_logf(ANDROID_LOG_INFO, "Vulkan safe mode set before init: %d", enabled ? 1 : 0);
+    } else {
+        dbg_logf(ANDROID_LOG_WARN, "Vulkan safe mode=%d requested after init (restart app to apply)", enabled ? 1 : 0);
+    }
+}
+
+std::string Lfm3Engine::get_debug_log() {
+    std::lock_guard<std::mutex> lk(g_dbg_mutex);
+    if (g_dbg_lines.empty()) {
+        return "(debug log is empty)";
+    }
+    std::string out;
+    out.reserve(g_dbg_lines.size() * 96);
+    for (const auto & line : g_dbg_lines) {
+        out += line;
+        out.push_back('\n');
+    }
+    return out;
+}
+
+void Lfm3Engine::clear_debug_log() {
+    std::lock_guard<std::mutex> lk(g_dbg_mutex);
+    g_dbg_lines.clear();
 }
 
 void Lfm3Engine::unload() {
