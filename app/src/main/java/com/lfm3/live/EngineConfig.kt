@@ -51,7 +51,7 @@ data class EngineConfig(
     var useGpu: Boolean = true,
     var nGpuLayers: Int = 99,
     var offloadKqv: Boolean = true,
-    var vulkanSafeMode: Boolean = false,
+    var vkCompatMode: Int = 0, // 0=Default, 1=NoFusion, 2=NoCoopmat/FAFlip, 3=NoIntDot
     var appMode: AppMode = AppMode.LIVE_VOICE,
     var useSpeaker: Boolean = true, // true = loudspeaker (Gemini Live style), false = earpiece
     var handsFreeVad: Boolean = true,
@@ -98,7 +98,7 @@ data class EngineConfig(
             putBoolean("useGpu", useGpu)
             putInt("nGpuLayers", nGpuLayers)
             putBoolean("offloadKqv", offloadKqv)
-            putBoolean("vulkanSafeMode", vulkanSafeMode)
+            putInt("vkCompatMode", vkCompatMode)
             putInt("appMode", appMode.id)
             putBoolean("useSpeaker", useSpeaker)
             putBoolean("handsFreeVad", handsFreeVad)
@@ -129,6 +129,7 @@ data class EngineConfig(
 
         val CONTEXT_SIZES = intArrayOf(2048, 4096, 8192, 16384, 32768)
         val REPLY_BUFFERS_MS = intArrayOf(250, 500, 750, 1000)
+        val VK_COMPAT_LABELS = arrayOf("Default", "No Fusion", "No Coopmat", "No IntDot")
 
         private fun prefs(ctx: Context): SharedPreferences =
             ctx.getSharedPreferences("lfm3_live_cfg", Context.MODE_PRIVATE)
@@ -141,13 +142,27 @@ data class EngineConfig(
         fun isGpuLoadPending(ctx: Context): Boolean =
             prefs(ctx).getBoolean("gpuLoadPending", false)
 
-        fun commitVulkanSafeMode(ctx: Context, enabled: Boolean) {
-            prefs(ctx).edit().putBoolean("vulkanSafeMode", enabled).commit()
+        fun commitVkCompatMode(ctx: Context, mode: Int) {
+            prefs(ctx).edit().putInt("vkCompatMode", mode.coerceIn(0, 3)).commit()
         }
+
+        fun markVkInitPending(ctx: Context, pending: Boolean) {
+            prefs(ctx).edit().putBoolean("vkInitPending", pending).commit()
+        }
+
+        fun isVkInitPending(ctx: Context): Boolean =
+            prefs(ctx).getBoolean("vkInitPending", false)
 
         fun load(ctx: Context): EngineConfig {
             val sp = prefs(ctx)
+            // Clear legacy v1.4.2 vulkanSafeMode flag that set GGML_VK_DISABLE_F16 and crashed Adreno 825.
+            if (sp.contains("vulkanSafeMode")) {
+                sp.edit().remove("vulkanSafeMode").commit()
+            }
             val kvId = sp.getInt("kvQuant", KvQuant.Q8_0.id)
+            val kv = KvQuant.values().firstOrNull { it.id == kvId } ?: KvQuant.Q8_0
+            val savedFa = sp.getBoolean("flashAttn", true)
+            val effectiveFa = if (kv != KvQuant.F16) true else savedFa
             val modeId = sp.getInt("appMode", AppMode.LIVE_VOICE.id)
             val savedPrompt = sp.getString("systemPrompt", DEFAULT_SYSTEM_PROMPT) ?: DEFAULT_SYSTEM_PROMPT
             val upgradedPrompt = if (savedPrompt == OLD_DEFAULT_PROMPT) DEFAULT_SYSTEM_PROMPT else savedPrompt
@@ -159,15 +174,15 @@ data class EngineConfig(
                 nUbatch = sp.getInt("nUbatch", 256),
                 nThreads = sp.getInt("nThreads", 4),
                 nThreadsBatch = sp.getInt("nThreadsBatch", 6),
-                kvQuant = KvQuant.values().firstOrNull { it.id == kvId } ?: KvQuant.Q8_0,
-                flashAttn = true, // Always required for quantized Q4_0 / Q8_0 KV cache
+                kvQuant = kv,
+                flashAttn = effectiveFa,
                 useMmap = sp.getBoolean("useMmap", true),
                 pinCores = sp.getBoolean("pinCores", true),
                 pollLevel = sp.getInt("pollLevel", 100),
                 useGpu = sp.getBoolean("useGpu", true),
                 nGpuLayers = sp.getInt("nGpuLayers", 99),
                 offloadKqv = sp.getBoolean("offloadKqv", true),
-                vulkanSafeMode = sp.getBoolean("vulkanSafeMode", false),
+                vkCompatMode = sp.getInt("vkCompatMode", 0).coerceIn(0, 3),
                 appMode = AppMode.values().firstOrNull { it.id == modeId } ?: AppMode.LIVE_VOICE,
                 useSpeaker = sp.getBoolean("useSpeaker", true),
                 handsFreeVad = sp.getBoolean("handsFreeVad", true),

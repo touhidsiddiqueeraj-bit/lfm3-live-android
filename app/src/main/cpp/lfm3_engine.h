@@ -122,9 +122,11 @@ public:
     ModelCapabilities get_capabilities() const;
     TurnStats get_live_stats() const;
     static std::string detect_gpu_name();
-    static void set_vulkan_safe_mode(bool enabled);
+    // 0=Default, 1=No Fusion/Opt, 2=No Coopmat/FA-Flip, 3=No IntDot/Fusion (never forces DISABLE_F16)
+    static void set_vulkan_compat_mode(int mode);
     static std::string get_debug_log();
     static void clear_debug_log();
+    std::string probe_nan_op(const LoadConfig & cfg);
 
     void reset_conversation();
     void request_cancel();
