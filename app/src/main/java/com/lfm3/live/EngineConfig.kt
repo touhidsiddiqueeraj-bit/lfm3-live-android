@@ -24,13 +24,15 @@ enum class HardwarePreset(
     val nUbatch: Int,
     val kvQuant: KvQuant,
     val nCtx: Int,
-    val pollLevel: Int
+    val pollLevel: Int,
+    val useGpu: Boolean = true,
+    val nGpuLayers: Int = 99
 ) {
-    // Universal presets dynamically pinned to each phone's fastest CPU cores
-    BALANCED("turbo", "Balanced", 4, 6, 512, 256, KvQuant.Q8_0, 8192, 100),
-    MAX_SPEED("max", "Max Speed", 6, 8, 512, 256, KvQuant.Q4_0, 4096, 100),
-    FULL_CTX_LOW_RAM("ctx32k", "32K Q4", 4, 6, 512, 128, KvQuant.Q4_0, 32768, 100),
-    COOL_BATTERY("cool", "Cool", 3, 4, 256, 128, KvQuant.Q4_0, 4096, 25)
+    // Universal presets dynamically pinned to each phone's fastest CPU cores & Vulkan GPU
+    BALANCED("turbo", "Balanced", 4, 6, 512, 256, KvQuant.Q8_0, 8192, 100, true, 99),
+    MAX_SPEED("max", "Max Speed", 6, 8, 512, 256, KvQuant.Q4_0, 4096, 100, true, 99),
+    FULL_CTX_LOW_RAM("ctx32k", "32K Q4", 4, 6, 512, 128, KvQuant.Q4_0, 32768, 100, true, 99),
+    COOL_BATTERY("cool", "Cool", 3, 4, 256, 128, KvQuant.Q4_0, 4096, 25, false, 0)
 }
 
 data class EngineConfig(
@@ -46,6 +48,8 @@ data class EngineConfig(
     var useMmap: Boolean = true,
     var pinCores: Boolean = true,
     var pollLevel: Int = 100,
+    var useGpu: Boolean = true,
+    var nGpuLayers: Int = 99,
     var appMode: AppMode = AppMode.LIVE_VOICE,
     var useSpeaker: Boolean = true, // true = loudspeaker (Gemini Live style), false = earpiece
     var handsFreeVad: Boolean = true,
@@ -69,6 +73,8 @@ data class EngineConfig(
         kvQuant = p.kvQuant
         nCtx = p.nCtx
         pollLevel = p.pollLevel
+        useGpu = p.useGpu
+        nGpuLayers = p.nGpuLayers
         flashAttn = true
         pinCores = true
     }
@@ -87,6 +93,8 @@ data class EngineConfig(
             putBoolean("useMmap", useMmap)
             putBoolean("pinCores", pinCores)
             putInt("pollLevel", pollLevel)
+            putBoolean("useGpu", useGpu)
+            putInt("nGpuLayers", nGpuLayers)
             putInt("appMode", appMode.id)
             putBoolean("useSpeaker", useSpeaker)
             putBoolean("handsFreeVad", handsFreeVad)
@@ -140,6 +148,8 @@ data class EngineConfig(
                 useMmap = sp.getBoolean("useMmap", true),
                 pinCores = sp.getBoolean("pinCores", true),
                 pollLevel = sp.getInt("pollLevel", 100),
+                useGpu = sp.getBoolean("useGpu", true),
+                nGpuLayers = sp.getInt("nGpuLayers", 99),
                 appMode = AppMode.values().firstOrNull { it.id == modeId } ?: AppMode.LIVE_VOICE,
                 useSpeaker = sp.getBoolean("useSpeaker", true),
                 handsFreeVad = sp.getBoolean("handsFreeVad", true),

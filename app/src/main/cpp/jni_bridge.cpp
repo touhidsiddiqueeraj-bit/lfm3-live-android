@@ -89,8 +89,20 @@ JNIEXPORT jstring JNICALL
 Java_com_lfm3_live_NativeEngine_nativeDetectHardware(JNIEnv * env, jobject /*thiz*/) {
     auto topo = lfm3::CpuTopology::detect();
     std::string simd = lfm3::CpuTopology::cpu_features_summary();
+    std::string gpu = lfm3::Lfm3Engine::detect_gpu_name();
     std::string out = topo.summary + " • " + simd;
+    if (!gpu.empty()) {
+        out += " • GPU: " + gpu;
+    } else {
+        out += " • GPU: none";
+    }
     return env->NewStringUTF(out.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_lfm3_live_NativeEngine_nativeDetectGpu(JNIEnv * env, jobject /*thiz*/) {
+    std::string gpu = lfm3::Lfm3Engine::detect_gpu_name();
+    return env->NewStringUTF(gpu.c_str());
 }
 
 JNIEXPORT jfloat JNICALL
@@ -106,7 +118,8 @@ Java_com_lfm3_live_NativeEngine_nativeLoad(
         jint n_threads, jint n_threads_batch,
         jint kv_type, jboolean flash_attn,
         jboolean use_mmap, jboolean pin_cores,
-        jint poll_level, jobject progress_listener) {
+        jint poll_level, jboolean use_gpu, jint n_gpu_layers,
+        jobject progress_listener) {
 
     lfm3::LoadConfig cfg;
     cfg.model_path      = from_jstring(env, model_path);
@@ -121,6 +134,8 @@ Java_com_lfm3_live_NativeEngine_nativeLoad(
     cfg.use_mmap        = use_mmap == JNI_TRUE;
     cfg.pin_cores       = pin_cores == JNI_TRUE;
     cfg.poll_level      = (uint32_t) (poll_level > 0 ? poll_level : 0);
+    cfg.use_gpu         = use_gpu == JNI_TRUE;
+    cfg.n_gpu_layers    = n_gpu_layers;
 
     jmethodID prog_mid = nullptr;
     jclass prog_cls = nullptr;
@@ -160,7 +175,7 @@ Java_com_lfm3_live_NativeEngine_nativeIsLoaded(JNIEnv * /*env*/, jobject /*thiz*
 JNIEXPORT jintArray JNICALL
 Java_com_lfm3_live_NativeEngine_nativeGetCapsFlags(JNIEnv * env, jobject /*thiz*/) {
     auto c = g_engine.get_capabilities();
-    jint vals[9] = {
+    jint vals[11] = {
         c.loaded ? 1 : 0,
         c.has_audio_in ? 1 : 0,
         c.has_audio_out ? 1 : 0,
@@ -170,9 +185,11 @@ Java_com_lfm3_live_NativeEngine_nativeGetCapsFlags(JNIEnv * env, jobject /*thiz*
         c.audio_in_rate,
         c.audio_out_rate,
         c.n_ctx,
+        c.using_gpu ? 1 : 0,
+        c.gpu_available ? 1 : 0,
     };
-    jintArray out = env->NewIntArray(9);
-    env->SetIntArrayRegion(out, 0, 9, vals);
+    jintArray out = env->NewIntArray(11);
+    env->SetIntArrayRegion(out, 0, 11, vals);
     return out;
 }
 

@@ -30,12 +30,58 @@ set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod+fp16" CACHE STRING "" FORCE)
 set(GGML_CPU_KLEIDIAI ON CACHE BOOL "" FORCE)
 set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
 set(GGML_STATIC ON CACHE BOOL "" FORCE)
-set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
+set(GGML_VULKAN ON CACHE BOOL "" FORCE)
+set(GGML_VULKAN_SHADERC_SHARED OFF CACHE BOOL "" FORCE)
 set(GGML_OPENCL OFF CACHE BOOL "" FORCE)
 set(GGML_CUDA OFF CACHE BOOL "" FORCE)
 set(GGML_METAL OFF CACHE BOOL "" FORCE)
 set(GGML_BLAS OFF CACHE BOOL "" FORCE)
 set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
+
+# Android NDK r27 ships Vulkan 1.3.275 C headers without vulkan.hpp.
+# Fetch matching Khronos Vulkan-Headers + Vulkan-Hpp (header-only) so ggml-vulkan compiles
+# cleanly while dynamically linking the universal Android libvulkan.so loader.
+if (GGML_VULKAN)
+    include(FetchContent)
+    if (POLICY CMP0135)
+        cmake_policy(SET CMP0135 NEW)
+    endif()
+    FetchContent_Declare(
+        vulkan_headers
+        URL https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.341.tar.gz
+        SOURCE_SUBDIR unused
+    )
+    FetchContent_Declare(
+        vulkan_hpp
+        URL https://github.com/KhronosGroup/Vulkan-Hpp/archive/refs/tags/v1.4.341.tar.gz
+        SOURCE_SUBDIR unused
+    )
+    FetchContent_MakeAvailable(vulkan_headers vulkan_hpp)
+
+    set(AYA_VK_INCLUDE_DIR "${CMAKE_BINARY_DIR}/vulkan-include")
+    file(REMOVE_RECURSE "${AYA_VK_INCLUDE_DIR}")
+    file(MAKE_DIRECTORY "${AYA_VK_INCLUDE_DIR}/vulkan" "${AYA_VK_INCLUDE_DIR}/vk_video")
+    file(COPY "${vulkan_headers_SOURCE_DIR}/include/vulkan/" DESTINATION "${AYA_VK_INCLUDE_DIR}/vulkan")
+    file(COPY "${vulkan_headers_SOURCE_DIR}/include/vk_video/" DESTINATION "${AYA_VK_INCLUDE_DIR}/vk_video")
+    file(GLOB AYA_VK_HPP_FILES "${vulkan_hpp_SOURCE_DIR}/vulkan/*.hpp")
+    file(COPY ${AYA_VK_HPP_FILES} DESTINATION "${AYA_VK_INCLUDE_DIR}/vulkan")
+
+    find_library(AYA_VULKAN_LIB vulkan REQUIRED)
+    set(Vulkan_INCLUDE_DIR "${AYA_VK_INCLUDE_DIR}" CACHE PATH "" FORCE)
+    set(Vulkan_INCLUDE_DIRS "${AYA_VK_INCLUDE_DIR}" CACHE PATH "" FORCE)
+    set(Vulkan_LIBRARY "${AYA_VULKAN_LIB}" CACHE FILEPATH "" FORCE)
+    set(Vulkan_LIBRARIES "${AYA_VULKAN_LIB}" CACHE FILEPATH "" FORCE)
+    set(Vulkan_FOUND TRUE CACHE BOOL "" FORCE)
+    find_program(AYA_GLSLC glslc
+        HINTS "${ANDROID_NDK}/shader-tools/linux-x86_64"
+              "${ANDROID_NDK}/shader-tools/darwin-x86_64"
+              "${ANDROID_NDK}/shader-tools/windows-x86_64"
+    )
+    if (AYA_GLSLC)
+        set(Vulkan_GLSLC_EXECUTABLE "${AYA_GLSLC}" CACHE FILEPATH "" FORCE)
+    endif()
+    message(STATUS "Aya Vulkan backend enabled: inc=${AYA_VK_INCLUDE_DIR} lib=${AYA_VULKAN_LIB} glslc=${AYA_GLSLC}")
+endif()
 
 set(LLAMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../third_party/llama.cpp")
 

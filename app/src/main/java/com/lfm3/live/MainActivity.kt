@@ -103,6 +103,9 @@ class MainActivity : Activity() {
     private var caps = ModelCaps()
     private var loadedCtx = 0
     private var loadedKv: KvQuant? = null
+    private var loadedUseGpu = false
+    private var loadedGpuLayers = 0
+    private var detectedGpu = ""
     private val liveLoopActive = AtomicBoolean(false)
     private val isGenerating = AtomicBoolean(false)
     private val voiceTurnOpen = AtomicBoolean(false)
@@ -149,6 +152,7 @@ class MainActivity : Activity() {
         audio.setPrebufferMs(cfg.replyBufferMs)
         audio.setSpeakerMode(this, cfg.useSpeaker)
         val hw = runCatching { engine.detectHardware() }.getOrDefault("arm64-v8a")
+        detectedGpu = runCatching { engine.detectGpu() }.getOrDefault("")
         val deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Device"
         tvHwInfo.text = "$deviceName • $hw"
 
@@ -766,14 +770,18 @@ class MainActivity : Activity() {
                     setVisualState(GlassBackgroundView.VisualState.IDLE, "LOAD FAILED")
                     loadedCtx = 0
                     loadedKv = null
+                    loadedUseGpu = false
+                    loadedGpuLayers = 0
                     updateBadges()
                     android.app.AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                        .setTitle("Could not apply context")
+                        .setTitle("Could not apply settings")
                         .setMessage(msg)
-                        .setPositiveButton("Use Safe 8K + Q4_0") { _, _ ->
+                        .setPositiveButton("Use Safe CPU 8K + Q4_0") { _, _ ->
                             cfg.nCtx = 8192
                             cfg.kvQuant = KvQuant.Q4_0
                             cfg.nUbatch = 128
+                            cfg.useGpu = false
+                            cfg.nGpuLayers = 0
                             cfg.save(this@MainActivity)
                             loadModelAsync()
                         }
@@ -783,6 +791,8 @@ class MainActivity : Activity() {
                     if (res.startsWith("WARN:")) toast(res.removePrefix("WARN:"))
                     loadedCtx = caps.nCtx
                     loadedKv = requestedCfg.kvQuant
+                    loadedUseGpu = caps.usingGpu
+                    loadedGpuLayers = if (caps.usingGpu) requestedCfg.nGpuLayers else 0
                     cfg.nCtx = caps.nCtx
                     cfg.save(this@MainActivity)
                     updateBadges()
@@ -822,11 +832,24 @@ class MainActivity : Activity() {
         }
         val activeKv = loadedKv ?: cfg.kvQuant
         val activeCtx = if (loadedCtx > 0) loadedCtx else cfg.nCtx
-        val dirty = caps.loaded && (cfg.nCtx != loadedCtx || cfg.kvQuant != loadedKv)
-        tvKvBadge.text = if (dirty) {
-            "${cfg.kvQuant.label}•${cfg.nCtx / 1024}K*"
+        val activeGpu = if (caps.loaded) loadedUseGpu else (cfg.useGpu && cfg.nGpuLayers > 0 && detectedGpu.isNotEmpty())
+        val wantGpu = cfg.useGpu && cfg.nGpuLayers > 0 && (caps.gpuAvailable || detectedGpu.isNotEmpty())
+        val wantLayers = if (wantGpu) cfg.nGpuLayers else 0
+        val dirty = caps.loaded && (
+            cfg.nCtx != loadedCtx ||
+            cfg.kvQuant != loadedKv ||
+            wantGpu != loadedUseGpu ||
+            (wantGpu && wantLayers != loadedGpuLayers)
+        )
+        val backendTag = if (dirty) {
+            if (wantGpu) "GPU" else "CPU"
         } else {
-            "${activeKv.label}•${activeCtx / 1024}K"
+            if (activeGpu) "GPU" else "CPU"
+        }
+        tvKvBadge.text = if (dirty) {
+            "$backendTag•${cfg.kvQuant.label}•${cfg.nCtx / 1024}K*"
+        } else {
+            "$backendTag•${activeKv.label}•${activeCtx / 1024}K"
         }
     }
 
@@ -1128,6 +1151,45 @@ class MainActivity : Activity() {
             updateBadges()
         }
 
+        // Compute Backend (Vulkan GPU with automatic CPU fallback)
+        addSection("COMPUTE BACKEND")
+        val hasGpu = caps.gpuAvailable || detectedGpu.isNotEmpty()
+        addChipRow(listOf(
+            "GPU (Vulkan)" to (cfg.useGpu && cfg.nGpuLayers > 0),
+            "CPU (KleidiAI)" to (!cfg.useGpu || cfg.nGpuLayers <= 0)
+        )) { idx ->
+            if (idx == 0) {
+                cfg.useGpu = true
+                if (cfg.nGpuLayers <= 0) cfg.nGpuLayers = 99
+            } else {
+                cfg.useGpu = false
+                cfg.nGpuLayers = 0
+            }
+            cfg.save(this)
+            updateBadges()
+        }
+        if (cfg.useGpu && !hasGpu) {
+            val gpuWarn = TextView(this).apply {
+                text = "No Vulkan GPU detected on this device — will automatically run on CPU."
+                setTextColor(getColor(R.color.text_muted))
+                textSize = 11f
+                setPadding(dp(4), dp(4), dp(4), dp(2))
+            }
+            tuningContainer.addView(gpuWarn)
+        } else if (cfg.useGpu && cfg.nGpuLayers > 0) {
+            addSection("GPU LAYERS OFFLOADED")
+            val layerOpts = intArrayOf(99, 16, 8)
+            addChipRow(listOf(
+                "All (99)" to (cfg.nGpuLayers >= 24),
+                "16 Layers" to (cfg.nGpuLayers == 16),
+                "8 Layers" to (cfg.nGpuLayers == 8)
+            )) { idx ->
+                cfg.nGpuLayers = layerOpts[idx]
+                cfg.save(this)
+                updateBadges()
+            }
+        }
+
         // KV Cache Quantization (supports Q4_0 / Q8_0 / F16 with Flash Attn!)
         addSection("KV CACHE QUANTIZATION (FLASH ATTN ON)")
         addChipRow(KvQuant.values().map { "${it.label} (${it.hint})" to (cfg.kvQuant == it) }) { idx ->
@@ -1143,9 +1205,12 @@ class MainActivity : Activity() {
             cfg.save(this)
             updateBadges()
         }
-        if (caps.loaded && (cfg.nCtx != loadedCtx || cfg.kvQuant != loadedKv)) {
+        val wantGpuNow = cfg.useGpu && cfg.nGpuLayers > 0 && hasGpu
+        val wantLayersNow = if (wantGpuNow) cfg.nGpuLayers else 0
+        if (caps.loaded && (cfg.nCtx != loadedCtx || cfg.kvQuant != loadedKv || wantGpuNow != loadedUseGpu || (wantGpuNow && wantLayersNow != loadedGpuLayers))) {
             val hint = TextView(this).apply {
-                text = "Tap Apply & Load below to resize context (${cfg.kvQuant.label} • ${cfg.nCtx / 1024}K)"
+                val b = if (wantGpuNow) "GPU" else "CPU"
+                text = "Tap Apply & Load below to switch ($b • ${cfg.kvQuant.label} • ${cfg.nCtx / 1024}K)"
                 setTextColor(getColor(R.color.accent_cyan))
                 textSize = 11f
                 setPadding(dp(4), dp(5), dp(4), dp(2))

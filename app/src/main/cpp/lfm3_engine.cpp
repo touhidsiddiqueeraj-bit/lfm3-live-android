@@ -2,6 +2,7 @@
 #include "cpu_topology.h"
 
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "llama.h"
 #include "mtmd.h"
@@ -860,16 +861,44 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
         return false;
     }
 
+    const std::string gpu_name = detect_gpu_name();
+    const bool gpu_available = !gpu_name.empty();
+
+    LoadConfig effective = cfg;
+    // Quantized K/V caches (Q4_0 / Q8_0) strictly require Flash Attention in llama.cpp.
+    if (effective.kv_type != KvCacheType::F16) {
+        effective.flash_attn = true;
+    }
+    // Clamp ubatch at >=16K context so Flash Attention scratch memory stays compact on mobile RAM.
+    if (effective.n_ctx >= 16384 && effective.n_ubatch > 128) {
+        effective.n_ubatch = 128;
+    }
+    effective.n_ctx = std::max(512, effective.n_ctx);
+    effective.n_batch = std::max(64, std::min(effective.n_batch, effective.n_ctx));
+    effective.n_ubatch = std::max(64, std::min(effective.n_ubatch, effective.n_batch));
+
+    bool want_gpu = effective.use_gpu && effective.n_gpu_layers > 0 && gpu_available;
+    std::string gpu_note;
+    if (effective.use_gpu && effective.n_gpu_layers > 0 && !gpu_available) {
+        gpu_note = "No Vulkan GPU detected; running on CPU (KleidiAI).";
+    }
+    if (!want_gpu) {
+        effective.use_gpu = false;
+        effective.n_gpu_layers = 0;
+    }
+
     const bool reuse_weights =
         impl_->model != nullptr &&
-        impl_->cfg.model_path == cfg.model_path &&
-        impl_->cfg.mmproj_path == cfg.mmproj_path &&
-        impl_->cfg.use_mmap == cfg.use_mmap;
+        impl_->cfg.model_path == effective.model_path &&
+        impl_->cfg.mmproj_path == effective.mmproj_path &&
+        impl_->cfg.use_mmap == effective.use_mmap &&
+        impl_->cfg.use_gpu == effective.use_gpu &&
+        impl_->cfg.n_gpu_layers == effective.n_gpu_layers;
 
     if (!reuse_weights) {
         unload();
     } else {
-        // Fast path: keep model + mmproj in RAM and only rebuild context + threadpools + gen pipeline!
+        // Fast path: keep model + mmproj in RAM/VRAM and only rebuild context + threadpools + gen pipeline!
         impl_->loaded.store(false);
         impl_->cancel_requested.store(true);
         impl_->stream.reset();
@@ -890,34 +919,21 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
         }
     }
 
-    LoadConfig effective = cfg;
-    // Quantized K/V caches (Q4_0 / Q8_0) strictly require Flash Attention in llama.cpp.
-    if (effective.kv_type != KvCacheType::F16) {
-        effective.flash_attn = true;
-    }
-    // Clamp ubatch at >=16K context so Flash Attention scratch memory stays compact on mobile RAM.
-    if (effective.n_ctx >= 16384 && effective.n_ubatch > 128) {
-        effective.n_ubatch = 128;
-    }
-    effective.n_ctx = std::max(512, effective.n_ctx);
-    effective.n_batch = std::max(64, std::min(effective.n_batch, effective.n_ctx));
-    effective.n_ubatch = std::max(64, std::min(effective.n_ubatch, effective.n_batch));
-
     impl_->cfg = effective;
     impl_->cancel_requested.store(false);
 
-    ALOGI("Loading Aya/LFM3 model (reuse=%d): %s (mmproj: %s) ctx=%d batch=%d/%d kv=%d fa=%d t=%d/%d cpu=[%s]",
-          reuse_weights ? 1 : 0,
+    ALOGI("Loading Aya/LFM3 model (reuse=%d gpu=%d/%d [%s]): %s (mmproj: %s) ctx=%d batch=%d/%d kv=%d fa=%d t=%d/%d cpu=[%s]",
+          reuse_weights ? 1 : 0, want_gpu ? 1 : 0, effective.n_gpu_layers,
+          gpu_available ? gpu_name.c_str() : "none",
           effective.model_path.c_str(), effective.mmproj_path.c_str(),
           effective.n_ctx, effective.n_batch, effective.n_ubatch,
           (int) effective.kv_type, effective.flash_attn ? 1 : 0,
           effective.n_threads, effective.n_threads_batch,
           impl_->topo.summary.c_str());
 
-    // 1. Load backbone model with mmap + extra_bufts (enables KleidiAI Q4_0 repacking!)
-    if (!reuse_weights) {
+    auto load_backbone = [&](bool try_gpu) -> bool {
         llama_model_params mparams = llama_model_default_params();
-        mparams.n_gpu_layers    = 0;
+        mparams.n_gpu_layers    = try_gpu ? effective.n_gpu_layers : 0;
         mparams.load_mode       = effective.use_mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
         mparams.use_extra_bufts = true;
         mparams.check_tensors   = false;
@@ -927,10 +943,30 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
         mparams.progress_callback_user_data = &prog_model;
 
         impl_->model = llama_model_load_from_file(effective.model_path.c_str(), mparams);
-        if (!impl_->model) {
+        return impl_->model != nullptr;
+    };
+
+    // 1. Load backbone model (Vulkan GPU offload with automatic CPU + KleidiAI fallback)
+    if (!reuse_weights) {
+        if (!load_backbone(want_gpu)) {
             std::string detail = get_last_llama_err();
-            err = "Failed to load model GGUF." + (detail.empty() ? "" : " " + detail);
-            return false;
+            if (want_gpu) {
+                ALOGW("GPU load failed (%s); falling back to CPU + KleidiAI", detail.c_str());
+                clear_last_llama_err();
+                want_gpu = false;
+                effective.use_gpu = false;
+                effective.n_gpu_layers = 0;
+                impl_->cfg = effective;
+                gpu_note = "Vulkan GPU load failed; fell back to CPU." + (detail.empty() ? "" : " (" + detail + ")");
+                if (!load_backbone(false)) {
+                    std::string cpu_detail = get_last_llama_err();
+                    err = "Failed to load model GGUF." + (cpu_detail.empty() ? "" : " " + cpu_detail);
+                    return false;
+                }
+            } else {
+                err = "Failed to load model GGUF." + (detail.empty() ? "" : " " + detail);
+                return false;
+            }
         }
         impl_->vocab = llama_model_get_vocab(impl_->model);
     } else if (progress_cb) {
@@ -947,7 +983,7 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
     }
 
     // 2. Create inference context with quantized KV cache + Flash Attention
-    auto make_cparams = [&](int32_t ubatch_override) {
+    auto make_cparams = [&](int32_t ubatch_override, bool use_gpu_kv) {
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx           = (uint32_t) effective.n_ctx;
         cparams.n_batch         = (uint32_t) effective.n_batch;
@@ -959,7 +995,7 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
         cparams.type_k          = map_kv_type(effective.kv_type);
         cparams.type_v          = map_kv_type(effective.kv_type);
         cparams.embeddings      = true;
-        cparams.offload_kqv     = false;
+        cparams.offload_kqv     = use_gpu_kv;
         cparams.kv_unified      = true;
         cparams.no_perf         = true;
         cparams.abort_callback  = abort_trampoline;
@@ -967,23 +1003,48 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
         return cparams;
     };
 
-    llama_context_params cparams = make_cparams(effective.n_ubatch);
-    impl_->lctx = llama_init_from_model(impl_->model, cparams);
-    if (!impl_->lctx && effective.n_ubatch > 128) {
-        ALOGW("llama_init_from_model failed at ubatch=%d, retrying ubatch=128", effective.n_ubatch);
+    auto try_init_ctx = [&](bool use_gpu_kv, llama_context_params & out_cparams) -> bool {
+        out_cparams = make_cparams(effective.n_ubatch, use_gpu_kv);
+        impl_->lctx = llama_init_from_model(impl_->model, out_cparams);
+        if (!impl_->lctx && effective.n_ubatch > 128) {
+            ALOGW("llama_init_from_model failed at ubatch=%d (gpu_kv=%d), retrying ubatch=128", effective.n_ubatch, use_gpu_kv ? 1 : 0);
+            clear_last_llama_err();
+            effective.n_ubatch = 128;
+            impl_->cfg.n_ubatch = 128;
+            out_cparams = make_cparams(128, use_gpu_kv);
+            impl_->lctx = llama_init_from_model(impl_->model, out_cparams);
+        }
+        if (!impl_->lctx && effective.n_ubatch > 64) {
+            ALOGW("llama_init_from_model failed at ubatch=128 (gpu_kv=%d), retrying ubatch=64", use_gpu_kv ? 1 : 0);
+            clear_last_llama_err();
+            effective.n_ubatch = 64;
+            impl_->cfg.n_ubatch = 64;
+            out_cparams = make_cparams(64, use_gpu_kv);
+            impl_->lctx = llama_init_from_model(impl_->model, out_cparams);
+        }
+        return impl_->lctx != nullptr;
+    };
+
+    llama_context_params cparams{};
+    if (!try_init_ctx(want_gpu, cparams) && want_gpu) {
+        std::string gpu_err = get_last_llama_err();
+        ALOGW("Vulkan context init failed (%s); retrying full CPU fallback", gpu_err.c_str());
         clear_last_llama_err();
-        effective.n_ubatch = 128;
-        impl_->cfg.n_ubatch = 128;
-        cparams = make_cparams(128);
-        impl_->lctx = llama_init_from_model(impl_->model, cparams);
-    }
-    if (!impl_->lctx && effective.n_ubatch > 64) {
-        ALOGW("llama_init_from_model failed at ubatch=128, retrying ubatch=64");
-        clear_last_llama_err();
-        effective.n_ubatch = 64;
-        impl_->cfg.n_ubatch = 64;
-        cparams = make_cparams(64);
-        impl_->lctx = llama_init_from_model(impl_->model, cparams);
+        // Reload weights cleanly on CPU to avoid leaving GPU buffers active
+        if (impl_->model) {
+            llama_model_free(impl_->model);
+            impl_->model = nullptr;
+            impl_->vocab = nullptr;
+        }
+        want_gpu = false;
+        effective.use_gpu = false;
+        effective.n_gpu_layers = 0;
+        impl_->cfg = effective;
+        gpu_note = "Vulkan init failed; fell back to CPU." + (gpu_err.empty() ? "" : " (" + gpu_err + ")");
+        if (load_backbone(false)) {
+            impl_->vocab = llama_model_get_vocab(impl_->model);
+            try_init_ctx(false, cparams);
+        }
     }
     if (!impl_->lctx) {
         std::string detail = get_last_llama_err();
@@ -991,7 +1052,7 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
               std::string(effective.kv_type == KvCacheType::Q4_0 ? "Q4_0" :
                           effective.kv_type == KvCacheType::Q8_0 ? "Q8_0" : "F16") + " KV." +
               (detail.empty() ? " Try Q4_0 KV cache or smaller context." : " (" + detail + ")");
-        if (!reuse_weights) {
+        if (!reuse_weights && impl_->model) {
             llama_model_free(impl_->model);
             impl_->model = nullptr;
             impl_->vocab = nullptr;
@@ -1010,11 +1071,11 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
     }
 
     // 4. Load multimodal projector + LiquidCodec decoder (mmproj-*.gguf)
+    // Keep mtmd/LiquidCodec on CPU to avoid Vulkan driver glitches & dispatch latency on tiny codec steps.
     if (!effective.mmproj_path.empty()) {
         if (!reuse_weights || !impl_->mctx) {
             mtmd_context_params mtp = mtmd_context_params_default();
             mtp.use_gpu          = false;
-            // Use fast decode core count so LiquidCodec/depthformer steps don't stall on slower efficiency cores
             mtp.n_threads        = std::max(1, effective.n_threads);
             mtp.print_timings    = false;
             mtp.warmup           = false;
@@ -1035,13 +1096,17 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
             }
         }
     }
-    if (!ctx_note.empty() && err.empty()) {
-        err = ctx_note;
+    if (err.empty()) {
+        if (!gpu_note.empty()) err = gpu_note;
+        else if (!ctx_note.empty()) err = ctx_note;
     }
 
     // 5. Inspect capabilities & sync actual padded n_ctx
     ModelCapabilities caps;
     caps.loaded = true;
+    caps.using_gpu = want_gpu;
+    caps.gpu_available = gpu_available;
+    caps.gpu_name = gpu_name;
     caps.n_ctx = (int32_t) llama_n_ctx(impl_->lctx);
     impl_->cfg.n_ctx = caps.n_ctx;
     caps.n_ctx_train = n_ctx_train;
@@ -1076,12 +1141,32 @@ bool Lfm3Engine::load(const LoadConfig & cfg, std::string & err, const std::func
     impl_->loaded.store(true);
 
     if (progress_cb) progress_cb(1.0f);
-    ALOGI("Loaded OK: desc=%s ctx=%d/%d ubatch=%d kv=%d audio_in=%d(%dHz) audio_out=%d(%dHz) think=%d omni=%d rss=%.1fMB simd=[%s]",
-          caps.model_desc.c_str(), caps.n_ctx, caps.n_ctx_train, effective.n_ubatch, (int) effective.kv_type,
+    ALOGI("Loaded OK: desc=%s gpu=%d(%s) ctx=%d/%d ubatch=%d kv=%d audio_in=%d(%dHz) audio_out=%d(%dHz) think=%d omni=%d rss=%.1fMB simd=[%s]",
+          caps.model_desc.c_str(), caps.using_gpu ? 1 : 0,
+          caps.gpu_name.empty() ? "none" : caps.gpu_name.c_str(),
+          caps.n_ctx, caps.n_ctx_train, effective.n_ubatch, (int) effective.kv_type,
           caps.has_audio_in, caps.audio_in_rate,
           caps.has_audio_out, caps.audio_out_rate, caps.supports_thinking,
           caps.is_omni, CpuTopology::get_rss_mb(), caps.simd_info.c_str());
     return true;
+}
+
+std::string Lfm3Engine::detect_gpu_name() {
+    llama_backend_init();
+    const size_t count = ggml_backend_dev_count();
+    for (size_t i = 0; i < count; i++) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (!dev) continue;
+        const auto type = ggml_backend_dev_type(dev);
+        if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            const char * desc = ggml_backend_dev_description(dev);
+            if (desc && desc[0] != '\0') return std::string(desc);
+            const char * name = ggml_backend_dev_name(dev);
+            if (name && name[0] != '\0') return std::string(name);
+            return "Vulkan GPU";
+        }
+    }
+    return "";
 }
 
 void Lfm3Engine::unload() {

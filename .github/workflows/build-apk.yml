@@ -71,8 +71,8 @@ jobs:
       - name: Set up ccache for native C++ builds
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: arm64-ndk27-llama-kleidiai
-          max-size: 1G
+          key: arm64-ndk27-llama-kleidiai-vulkan
+          max-size: 2G
 
       - name: Install Android SDK, NDK 27.3, and CMake 3.31.6
         uses: android-actions/setup-android@v3

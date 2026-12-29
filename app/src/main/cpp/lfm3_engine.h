@@ -34,6 +34,8 @@ struct LoadConfig {
     bool        use_mmap        = true;
     bool        pin_cores       = true;
     uint32_t    poll_level      = 100; // active spin-wait (pools pause when idle for 0% drain)
+    bool        use_gpu         = true; // offload backbone layers to Vulkan GPU when available
+    int32_t     n_gpu_layers    = 99;   // 99 = all layers on GPU
 };
 
 struct ModelCapabilities {
@@ -43,6 +45,8 @@ struct ModelCapabilities {
     bool        has_vision        = false;
     bool        supports_thinking = false;
     bool        is_omni           = false;
+    bool        using_gpu         = false;
+    bool        gpu_available     = false;
     int32_t     audio_in_rate     = 16000;
     int32_t     audio_out_rate    = 24000;
     int32_t     n_ctx_train       = 32768;
@@ -50,6 +54,7 @@ struct ModelCapabilities {
     std::string model_desc;
     std::string cpu_info;
     std::string simd_info;
+    std::string gpu_name;
 };
 
 struct TurnParams {
@@ -115,6 +120,7 @@ public:
 
     ModelCapabilities get_capabilities() const;
     TurnStats get_live_stats() const;
+    static std::string detect_gpu_name();
 
     void reset_conversation();
     void request_cancel();

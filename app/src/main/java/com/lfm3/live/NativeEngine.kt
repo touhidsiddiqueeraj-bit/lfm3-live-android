@@ -9,7 +9,9 @@ data class ModelCaps(
     val isOmni: Boolean = false,
     val audioInRate: Int = 16000,
     val audioOutRate: Int = 24000,
-    val nCtx: Int = 0
+    val nCtx: Int = 0,
+    val usingGpu: Boolean = false,
+    val gpuAvailable: Boolean = false
 )
 
 class NativeEngine {
@@ -34,6 +36,7 @@ class NativeEngine {
     }
 
     fun detectHardware(): String = nativeDetectHardware()
+    fun detectGpu(): String = nativeDetectGpu()
     fun getRssMb(): Float = nativeGetRssMb()
 
     fun load(cfg: EngineConfig, progress: ProgressListener?): String {
@@ -50,6 +53,8 @@ class NativeEngine {
             cfg.useMmap,
             cfg.pinCores,
             cfg.pollLevel,
+            cfg.useGpu,
+            cfg.nGpuLayers,
             progress
         )
         return String(raw, Charsets.UTF_8)
@@ -70,7 +75,9 @@ class NativeEngine {
             isOmni = f[5] == 1,
             audioInRate = f[6],
             audioOutRate = f[7],
-            nCtx = f[8]
+            nCtx = f[8],
+            usingGpu = if (f.size >= 10) f[9] == 1 else false,
+            gpuAvailable = if (f.size >= 11) f[10] == 1 else false
         )
     }
 
@@ -122,6 +129,7 @@ class NativeEngine {
         nativeVadProcess(pcm, nSamples, sampleRate, outRms)
 
     private external fun nativeDetectHardware(): String
+    private external fun nativeDetectGpu(): String
     private external fun nativeGetRssMb(): Float
     private external fun nativeLoad(
         modelPath: String, mmprojPath: String,
@@ -129,7 +137,8 @@ class NativeEngine {
         nThreads: Int, nThreadsBatch: Int,
         kvType: Int, flashAttn: Boolean,
         useMmap: Boolean, pinCores: Boolean,
-        pollLevel: Int, progressListener: ProgressListener?
+        pollLevel: Int, useGpu: Boolean, nGpuLayers: Int,
+        progressListener: ProgressListener?
     ): ByteArray
     private external fun nativeUnload()
     private external fun nativeIsLoaded(): Boolean

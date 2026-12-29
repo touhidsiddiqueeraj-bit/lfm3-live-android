@@ -27,6 +27,7 @@ Works across modern **`arm64-v8a` Android 12+ phones** (`ARMv8.2-a` with `dotpro
 3. **Tap the glowing orb and start talking.** That's it!
 
 ### Key Features
+- **Vulkan GPU acceleration (with automatic CPU fallback):** Offloads the LFM3 backbone and K/V cache to your phone's GPU (**Adreno, Mali, Xclipse, or Tensor**) via Android's universal `libvulkan.so` API, keeping `mtmd`/`LiquidCodec` safely on CPU. Switch between **`GPU (Vulkan)`** and **`CPU (KleidiAI)`** (or partial layer offload `All` / `16` / `8`) in **Settings → Compute Backend**. If a device lacks Vulkan or driver init fails, Aya falls back cleanly to CPU + KleidiAI.
 - **Loudspeaker-first voice chat:** Plays out of the **main speaker** by default (`USAGE_MEDIA` + `MODE_NORMAL` + `VOICE_RECOGNITION` mic input), automatically honoring Bluetooth / wired headsets when connected. Switch to **Earpiece** anytime in **Settings → Audio Output**.
 - **One-tap New Chat (`+` button):** Located in the top floating glass bar — clears the KV context, captions, and any attached image instantly while keeping the model warm in RAM.
 - **Camera & Photo Vision (`LFM3-Omni-2B`):** Tap the **Camera** icon in the bottom dock to open a floating live preview (front/back flip, **Show Frame** snap, or **Gallery** photo picker). If the live camera is open when you speak or send a message, Aya automatically attaches the current frame!
@@ -44,7 +45,7 @@ Inside **Settings → One-Tap Download**, you can switch between any of these ve
 | **Voice + Camera Vision (Non-Thinking)** | [`LiquidAI/LFM3-Omni-2B-GGUF`](https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF) | `LFM3-Omni-2B-Q4_0.gguf` | `mmproj-LFM3-Omni-2B-Q4_0.gguf` | ~1.32 GB |
 | **Text-Only + Deep Reasoning** | [`LiquidAI/LFM3-1.7B-GGUF`](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) | `LFM3-1.7B-QAD-Q4_0.gguf` | *(none needed)* | ~1.05 GB |
 
-> **Why `Q4_0`?** It unlocks ARM KleidiAI's fastest integer dot-product / `i8mm` repacked kernels across modern ARM CPUs while keeping storage + RAM around ~1.23 GB. Pick `Q4_K_M` + `mmproj-Q8_0` if your device has plenty of RAM and you want slightly higher voice fidelity.
+> **Why `Q4_0`?** It unlocks ARM KleidiAI's fastest integer dot-product / `i8mm` repacked kernels on CPU and runs natively on Vulkan GPUs while keeping storage + RAM around ~1.23 GB. Pick `Q4_K_M` + `mmproj-Q8_0` if your device has plenty of RAM and you want slightly higher voice fidelity.
 
 ---
 
@@ -53,8 +54,8 @@ Inside **Settings → One-Tap Download**, you can switch between any of these ve
 | Optimization | Detail |
 |---|---|
 | **Tiny UI RAM Footprint** | **Zero Jetpack Compose, zero AndroidX, zero CameraX, zero third-party UI libraries.** Uses pure Android Views, GPU `RenderEffect` blur, zero-allocation 120 Hz canvas shaders, and direct `Camera2`. |
-| **Zero-Overhead Native Engine** | `liblfm3_voice.so` links `llama.cpp`, `mtmd`, and `LiquidCodec` directly in-process via JNI. **No local HTTP server, no WebSocket, no JSON, no base64.** |
-| **Universal ARMv8.2+ & KleidiAI** | Compiled with `-O3 -march=armv8.2-a+dotprod+fp16 -fno-semantic-interposition -fomit-frame-pointer` and **ARM KleidiAI v1.32.0** runtime-dispatched `dotprod` / `i8mm` / `sve_i8mm` micro-kernels + weight repacking. |
+| **Zero-Overhead Native Engine** | `liblfm3_voice.so` links `llama.cpp`, `ggml-vulkan`, `mtmd`, and `LiquidCodec` directly in-process via JNI. **No local HTTP server, no WebSocket, no JSON, no base64.** |
+| **Vulkan GPU + KleidiAI Fallback** | Universal Android `libvulkan.so` offload (`Q4_0` / `Q8_0` / `F16` Flash Attention, LFM3 `SSM_CONV` + `ROPE` + `RMS_NORM`) with embedded runtime shader compiler (`shaderc`). CPU fallback uses `-O3 -march=armv8.2-a+dotprod+fp16` + **ARM KleidiAI v1.32.0** runtime-dispatched `i8mm` / `sve_i8mm` kernels. |
 | **Elevated Thread Priority & Polling** | Lowers inference & worker thread nice priority to `-10` (avoiding `SCHED_FIFO` `EPERM` on unrooted Android) and uses active `poll_level=100` during turns (zero futex wakeup overhead) while **pausing threadpools when idle**. |
 | **Fast Codec & Greedy Sampling** | Aligns `mtmd` / `LiquidCodec` thread count to the fastest decode cluster (avoiding slow-core stragglers), skips the 128K-vocab repeat penalty scan in greedy/voice mode, and throttles `/proc/self/statm` telemetry reads. |
 | **16 KB Page Alignment** | Built with `-Wl,-z,max-page-size=16384` and verified with `zipalign -P 16` for Android 15+ compatibility. |
@@ -72,24 +73,24 @@ flowchart LR
     Mic["16 kHz Mic (AEC + NS)"] --> VAD["Adaptive Energy/ZCR VAD + 200 ms Pre-roll"]
     Cam["Camera2 / Gallery (512px RGB24)"] --> Engine
     VAD --> Stream["mtmd_audio_stream (320 ms causal chunks)"]
-    Stream --> Engine["liblfm3_voice.so (llama.cpp + KleidiAI + Flash Attn)"]
+    Stream --> Engine["liblfm3_voice.so (Vulkan GPU / CPU KleidiAI)"]
     Engine -->|"Interleaved Text"| UI["Glassmorphic UI (Pure Framework Views)"]
     Engine -->|"24 kHz F32 LiquidCodec"| Ring["500 ms Ring Buffer -> Speaker AudioTrack"]
-    UI -.->|"New Chat / Barge-in / Mode / KV"| Engine
+    UI -.->|"GPU/CPU Toggle / New Chat / KV"| Engine
 ```
 
 ---
 
 ## Universal Performance Presets
 
-At launch, Aya reads `/sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq` to dynamically sort and pin threads to the fastest available cores on any phone (no hardcoded core IDs):
+At launch, Aya detects both your **Vulkan GPU** and CPU core frequencies (`/sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq`) automatically:
 
-| Preset | Decode Threads | Prefill Threads | KV Cache | Context | Batch / uBatch | Poll | Best For |
-|---|---:|---:|---|---:|---:|---:|---|
-| **Balanced** *(default)* | 4 (fastest cluster) | 6 | `Q8_0` | `8K` | 512 / 256 | 100 | Everyday live voice, best latency & clarity |
-| **Max Speed** | 6 | 8 | `Q4_0` | `4K` | 512 / 256 | 100 | Peak throughput & minimum RAM |
-| **32K Q4** | 4 | 6 | `Q4_0` | `32K` | 512 / 128 | 100 | Long multi-turn conversations on mobile RAM |
-| **Cool** | 3 | 4 | `Q4_0` | `4K` | 256 / 128 | 25 | Extended sessions with lower heat & battery |
+| Preset | Backend | Decode Threads | Prefill Threads | KV Cache | Context | Batch / uBatch | Poll | Best For |
+|---|---|---:|---:|---|---:|---:|---:|---|
+| **Balanced** *(default)* | **GPU (Vulkan)** | 4 (fastest cluster) | 6 | `Q8_0` | `8K` | 512 / 256 | 100 | Everyday live voice, best latency & clarity |
+| **Max Speed** | **GPU (Vulkan)** | 6 | 8 | `Q4_0` | `4K` | 512 / 256 | 100 | Peak throughput & minimum RAM |
+| **32K Q4** | **GPU (Vulkan)** | 4 | 6 | `Q4_0` | `32K` | 512 / 128 | 100 | Long multi-turn conversations on mobile RAM |
+| **Cool** | **CPU (KleidiAI)** | 3 | 4 | `Q4_0` | `4K` | 256 / 128 | 25 | Extended sessions with lower heat & battery |
 
 ### Live Telemetry Readout
 The top pill tracks real-time performance during every turn:
